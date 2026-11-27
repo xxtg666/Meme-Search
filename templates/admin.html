@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>管理后台 - Meme Search</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/admin.css">
+</head>
+<body class="admin-body">
+  <!-- 登录视图 (21.1) -->
+  <main id="loginView" class="login-view" hidden>
+    <div class="login-card">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">⌘</span>
+        <div>
+          <h1 class="login-title">Meme Search 管理后台</h1>
+          <p class="login-subtitle">输入管理员密钥以继续（会话由安全 Cookie 保持）</p>
+        </div>
+      </div>
+      <form id="loginForm" class="login-form" autocomplete="off">
+        <label class="field-label" for="loginKeyInput">管理员密钥</label>
+        <div class="login-input-row">
+          <input
+            type="password"
+            id="loginKeyInput"
+            name="key"
+            class="adm-input"
+            placeholder="请输入 ADMIN_SECRET_KEY 或 data/.admin_key"
+            autocomplete="current-password"
+            required
+          >
+          <button type="submit" id="loginSubmitBtn" class="adm-btn adm-btn-primary">登录</button>
+        </div>
+        <p id="loginError" class="login-error" role="alert" hidden></p>
+      </form>
+      <div class="login-footer">
+        <a href="/" class="adm-link">← 返回前台图库</a>
+        <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="toggle-theme">切换主题</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- 后台主界面 (21.2 - 21.6) -->
+  <div id="adminApp" class="admin-shell" hidden>
+    <!-- 顶部导航与全局操作 -->
+    <header class="admin-topbar">
+      <div class="topbar-left">
+        <a href="/admin" class="topbar-brand" data-action="go-default-tab">
+          <span class="brand-mark" aria-hidden="true">⌘</span>
+          <span class="brand-title">Meme Search 后台</span>
+        </a>
+        <nav class="admin-tabs" role="tablist" aria-label="后台功能分区">
+          <button type="button" role="tab" class="tab-btn is-active" data-tab="memes" aria-selected="true">
+            梗图管理
+          </button>
+          <button type="button" role="tab" class="tab-btn" data-tab="sources" aria-selected="false">
+            来源与导入
+            <span id="sourcesNoticeDot" class="tab-dot" hidden title="有待确认的迁移提示"></span>
+          </button>
+          <button type="button" role="tab" class="tab-btn" data-tab="tools" aria-selected="false">
+            整理工具
+          </button>
+          <button type="button" role="tab" class="tab-btn" data-tab="settings" aria-selected="false">
+            系统设置
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" id="btnTriggerFetch" class="adm-btn adm-btn-primary adm-btn-sm" data-action="trigger-fetch">
+          立即抓取
+        </button>
+        <button type="button" id="btnResetFailed" class="adm-btn adm-btn-secondary adm-btn-sm" data-action="reset-failed">
+          重置失败项
+        </button>
+        <button type="button" id="btnToggleLogs" class="adm-btn adm-btn-secondary adm-btn-sm" data-action="toggle-logs" aria-expanded="false">
+          运行日志 <span id="logCountBadge" class="adm-badge adm-badge-muted">0</span>
+        </button>
+        <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="toggle-theme" title="切换深浅色主题">
+          主题
+        </button>
+        <a href="/" class="adm-btn adm-btn-ghost adm-btn-sm" target="_blank" rel="noopener">前台</a>
+        <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="logout">退出</button>
+        <button type="button" class="adm-btn adm-btn-danger-outline adm-btn-sm" data-action="logout-all" title="使所有浏览器会话立即失效">
+          登出所有设备
+        </button>
+      </div>
+    </header>
+
+    <!-- 告警横幅区 (21.2) -->
+    <div id="alertStack" class="alert-stack" aria-live="polite"></div>
+
+    <!-- 全局进度状态条 (21.2 + CONVENTIONS §2 ETA) -->
+    <section id="statusBar" class="status-strip" aria-label="后台任务实时状态">
+      <!-- 抓取轨道 -->
+      <div class="status-track" id="trackFetch">
+        <div class="track-header">
+          <span class="track-title">
+            <span id="fetchDot" class="status-dot"></span>
+            Discord 抓取
+          </span>
+          <span id="fetchBadge" class="adm-badge adm-badge-muted">空闲</span>
+        </div>
+        <div id="fetchProgressWrap" class="progress-bar-wrap" hidden>
+          <div id="fetchProgressBar" class="progress-bar-fill"></div>
+        </div>
+        <div id="fetchSummaryText" class="track-detail">正在读取状态…</div>
+      </div>
+
+      <!-- AI 分析轨道 -->
+      <div class="status-track" id="trackAi">
+        <div class="track-header">
+          <span class="track-title">
+            <span id="aiDot" class="status-dot"></span>
+            AI 分析队列
+          </span>
+          <span id="aiBadge" class="adm-badge adm-badge-muted">空闲</span>
+        </div>
+        <div id="aiProgressWrap" class="progress-bar-wrap" hidden>
+          <div id="aiProgressBar" class="progress-bar-fill"></div>
+        </div>
+        <div id="aiSummaryText" class="track-detail">正在读取状态…</div>
+        <div id="aiCurrentList" class="track-current-items" hidden></div>
+      </div>
+
+      <!-- 维护任务轨道 -->
+      <div class="status-track status-track-maint" id="trackMaint" hidden>
+        <div class="track-header">
+          <span class="track-title">
+            <span id="maintDot" class="status-dot is-running"></span>
+            <span id="maintName">维护任务</span>
+          </span>
+          <span id="maintBadge" class="adm-badge adm-badge-accent">运行中</span>
+        </div>
+        <div class="progress-bar-wrap">
+          <div id="maintProgressBar" class="progress-bar-fill"></div>
+        </div>
+        <div id="maintSummaryText" class="track-detail"></div>
+      </div>
+    </section>
+
+    <!-- 日志抽屉 (21.2: 只追加新行 ≤500 DOM，离开底部或选中文字暂停自动滚动) -->
+    <section id="logDrawer" class="log-drawer" hidden aria-label="运行日志抽屉">
+      <div class="log-drawer-header">
+        <div class="log-drawer-title">
+          <span>实时运行日志</span>
+          <span id="logMetaText" class="text-muted text-xs">增量轮询 · 最多保留最新 500 行</span>
+        </div>
+        <div class="log-drawer-controls">
+          <select id="logLevelFilter" class="adm-select adm-select-sm" aria-label="日志级别筛选">
+            <option value="">全部级别</option>
+            <option value="INFO">INFO+</option>
+            <option value="WARNING">WARNING+</option>
+            <option value="ERROR">仅 ERROR</option>
+          </select>
+          <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="close-logs">收起</button>
+        </div>
+      </div>
+      <div class="log-viewport-wrap">
+        <div id="logList" class="log-viewport" role="log" aria-live="off"></div>
+        <button type="button" id="logJumpLatestBtn" class="log-jump-btn" data-action="log-jump-latest" hidden>
+          ↓ 回到最新
+        </button>
+      </div>
+    </section>
+
+    <!-- 四个主 Tab 容器 -->
+    <main class="admin-main">
+      <!-- Tab 1: 梗图管理 (21.3) -->
+      <section id="tab-memes" class="tab-panel" role="tabpanel"></section>
+
+      <!-- Tab 2: 来源与导入 (21.4) -->
+      <section id="tab-sources" class="tab-panel" role="tabpanel" hidden></section>
+
+      <!-- Tab 3: 整理工具 (21.5) -->
+      <section id="tab-tools" class="tab-panel" role="tabpanel" hidden></section>
+
+      <!-- Tab 4: 系统设置 (21.6) -->
+      <section id="tab-settings" class="tab-panel" role="tabpanel" hidden></section>
+    </main>
+  </div>
+
+  <!-- 通用模态框容器与轻提示容器 -->
+  <div id="modalRoot" class="modal-root" hidden></div>
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="/static/js/admin/index.js"></script>
+</body>
+</html>

@@ -1,5 +1,28 @@
-__pycache__/
-memes.txt
+# 运行数据目录
+data/
+
+# 环境变量
+.env
+
+# 旧版配置与迁移残留
+config.py
+config.old.py
+prompt.md
+prompt.old.md
+memes.txt*
+*.migrated
 memes.db
-meme_search.log
+memes.db-wal
+memes.db-shm
+meme_search.log*
 uploads/
+
+# Python 缓存与测试
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 协作与本地开发目录
+.swarm/
+.venv/
+venv/

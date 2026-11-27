@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{page_title}}</title>
+  {{{og_meta}}}
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header class="app-header">
+    <div class="app-header__inner">
+      <a href="/" class="brand">
+        <span class="brand__logo">M</span>
+        <span>Meme Search</span>
+      </a>
+      <div class="toolbar" style="display: flex;">
+        <a href="/" class="ms-btn">← 打开图库</a>
+        <button type="button" class="tool-btn" id="shareThemeBtn" title="切换深色/浅色主题">主题</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="share-main" id="shareRoot">
+    <noscript>请启用 JavaScript 查看梗图详情。</noscript>
+  </main>
+
+  <script type="application/json" id="meme-data">{{{meme_json}}}</script>
+  <script type="module" src="/static/js/share.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+services:
+  meme-search:
+    build: .
+    container_name: meme-search
+    restart: unless-stopped
+    ports:
+      - "${PORT:-5000}:${PORT:-5000}"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
