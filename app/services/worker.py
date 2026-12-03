@@ -1301,12 +1301,67 @@ def _schedule_background(coro: Any, *, name: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Status Snapshot & ETA (spec 14.5 + CONVENTIONS §2)
+# Status Snapshot & ETA (spec 14.5 + CONVENTIONS §2 + Round 2 public status)
 # ---------------------------------------------------------------------------
 def _read_logs_since(since: int) -> tuple[list[dict[str, Any]], int]:
     from app.logbuf import get_logs_since
 
     return get_logs_since(since=since, limit=STATUS_LOG_LIMIT)
+
+
+def _count_meme_summary() -> dict[str, int]:
+    """Count memes grouped by analysis_status for public progress overview."""
+    from sqlalchemy import func, select
+    from sqlalchemy.exc import OperationalError
+
+    from app.database import session_scope
+    from app.models import Meme
+    from app.settings import paths
+
+    if not paths().db_path.is_file():
+        return {"total": 0, "success": 0, "pending": 0, "failed": 0}
+
+    try:
+        with session_scope() as session:
+            rows = session.execute(
+                select(Meme.analysis_status, func.count(Meme.id)).group_by(
+                    Meme.analysis_status
+                )
+            ).all()
+    except OperationalError:
+        return {"total": 0, "success": 0, "pending": 0, "failed": 0}
+
+    by_status = {str(status): int(cnt or 0) for status, cnt in rows}
+    total = sum(by_status.values())
+    return {
+        "total": total,
+        "success": by_status.get("success", 0),
+        "pending": by_status.get("pending", 0),
+        "failed": by_status.get("failed", 0),
+    }
+
+
+def _sanitize_last_fetch(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "finished_at": raw.get("finished_at"),
+        "duration_s": float(raw.get("duration_s", 0.0) or 0.0),
+        "messages_scanned": int(raw.get("messages_scanned", 0) or 0),
+        "created": int(raw.get("created", 0) or 0),
+        "skipped": int(raw.get("skipped", 0) or 0),
+        "errors": int(raw.get("errors", 0) or 0),
+    }
+
+
+def _sanitize_last_ai(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "finished_at": raw.get("finished_at"),
+        "success": int(raw.get("success", 0) or 0),
+        "failed": int(raw.get("failed", 0) or 0),
+    }
 
 
 def get_status(since: int = 0) -> dict[str, Any]:
@@ -1363,6 +1418,61 @@ def get_status(since: int = 0) -> dict[str, Any]:
         "last_ai": _read_json_internal(LAST_AI_SUMMARY_KEY),
         "logs": logs,
         "latest_seq": latest_seq,
+    }
+
+
+def get_public_status() -> dict[str, Any]:
+    """Build sanitized public GET /api/status response (Round 2 §2 / SEC-06).
+
+    Excludes logs, latest_seq, pause_reason, unpublished current items, and raw errors.
+    """
+    from app.services.ai_analyzer import is_ai_configured
+
+    discord_configured = _is_discord_configured()
+    ai_configured = is_ai_configured()
+    queue_pending = count_queue_pending()
+    _maybe_finish_ai_round(queue_pending)
+
+    now_mono = time.monotonic()
+    with _state_lock:
+        paused = _ai_paused
+        inflight_count = len(_inflight)
+        round_done = _ai_round_done
+        round_success = _ai_round_success
+        round_failed = _ai_round_failed
+        times_snapshot = list(_completion_times)
+
+    remaining = inflight_count + queue_pending
+    round_total = round_done + remaining
+    rate_per_min, ai_eta_s = compute_ai_eta(
+        times_snapshot,
+        now=now_mono,
+        remaining=remaining,
+        configured=ai_configured,
+        paused=paused,
+    )
+
+    public_fetch = _fetch_progress.to_dict(configured=discord_configured)
+    public_fetch["source_name"] = ""
+
+    return {
+        "fetch": public_fetch,
+        "ai": {
+            "configured": ai_configured,
+            "paused": paused,
+            "queue_pending": queue_pending,
+            "round_done": round_done,
+            "round_total": round_total,
+            "success": round_success,
+            "failed": round_failed,
+            "active_count": inflight_count,
+            "rate_per_min": rate_per_min,
+            "eta_s": ai_eta_s,
+        },
+        "maintenance": _maintenance_progress.to_dict(now_mono=now_mono),
+        "last_fetch": _sanitize_last_fetch(_read_json_internal(LAST_FETCH_SUMMARY_KEY)),
+        "last_ai": _sanitize_last_ai(_read_json_internal(LAST_AI_SUMMARY_KEY)),
+        "summary": _count_meme_summary(),
     }
 
 

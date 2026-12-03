@@ -139,9 +139,11 @@ class MemeOut(BaseModel):
 
 
 class MemeSimilarOut(MemeOut):
-    """以图搜图 / 找相似响应项（15.5 / 18.1）。"""
+    """以图搜图 / 找相似响应项（15.5 / 18.1 / 第二轮第 3 节）。"""
 
-    distance: int
+    distance: int | None = None
+    match_type: Literal["visual", "tag"] = "visual"
+    shared_tags: list[str] = Field(default_factory=list)
 
 
 class AdminMemeOut(MemeOut):
@@ -259,6 +261,24 @@ def meme_to_out(meme: Meme) -> MemeOut:
     ordered_assets = sorted(meme.assets, key=lambda a: a.sort_order)
     base = _meme_base_kwargs(meme)
     return MemeOut(**base, assets=[asset_to_out(a) for a in ordered_assets])
+
+
+def meme_to_similar_out(
+    meme: Meme,
+    *,
+    distance: int | None = None,
+    match_type: Literal["visual", "tag"] = "visual",
+    shared_tags: list[str] | None = None,
+) -> MemeSimilarOut:
+    ordered_assets = sorted(meme.assets, key=lambda a: a.sort_order)
+    base = _meme_base_kwargs(meme)
+    return MemeSimilarOut(
+        **base,
+        assets=[asset_to_out(a) for a in ordered_assets],
+        distance=distance,
+        match_type=match_type,
+        shared_tags=list(shared_tags or []),
+    )
 
 
 def meme_to_admin_out(meme: Meme) -> AdminMemeOut:

@@ -768,13 +768,13 @@ export function createSourcesTab(container, ctx) {
       rowsState.forEach((row) => {
         const statusBadge = (() => {
           const st = String(row.status || '').toLowerCase();
-          if (isMessageLinkRow(row) && row.canAct) return el('span', { class: 'adm-badge adm-badge-accent', text: '✉️ 消息链接' });
-          if (['ok', 'addable', 'valid'].includes(st)) return el('span', { class: 'adm-badge adm-badge-success', text: '✅ 可添加' });
-          if (st === 'exists') return el('span', { class: 'adm-badge adm-badge-warning', text: '⚠️ 已存在' });
+          if (isMessageLinkRow(row) && row.canAct) return el('span', { class: 'adm-badge adm-badge-accent', text: '消息链接' });
+          if (['ok', 'addable', 'valid'].includes(st)) return el('span', { class: 'adm-badge adm-badge-success', text: '可添加' });
+          if (st === 'exists') return el('span', { class: 'adm-badge adm-badge-warning', text: '已存在' });
           if (['forbidden', 'not_found', 'no_permission', 'locked'].includes(st)) {
-            return el('span', { class: 'adm-badge adm-badge-danger', text: '🔒 无权限/不在服务器' });
+            return el('span', { class: 'adm-badge adm-badge-danger', text: '无权限/不在服务器' });
           }
-          return el('span', { class: 'adm-badge adm-badge-danger', text: '❌ 无法识别' });
+          return el('span', { class: 'adm-badge adm-badge-danger', text: '无法识别' });
         })();
 
         // 消息链接处理模式选择

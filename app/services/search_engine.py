@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, selectinload
@@ -986,8 +987,57 @@ def search_memes(
 
 
 # ---------------------------------------------------------------------------
-# 以图搜图与找相似（15.5）
+# 以图搜图与找相似（15.5 + 二轮视觉/标签双层相似）
 # ---------------------------------------------------------------------------
+
+SIMILAR_VISUAL_MAX_PHASH = 16
+SIMILAR_VISUAL_MAX_DHASH = 13
+IMAGE_SEARCH_MAX_PHASH = 16
+IMAGE_SEARCH_MAX_DHASH = 12
+
+# 泛滥/通用元标签：单标签命中时不作为独立召回依据，IDF 权重亦适当降权
+_GENERIC_SIMILAR_TAGS: frozenset[str] = frozenset(
+    {
+        "搞笑",
+        "沙雕",
+        "梗图",
+        "日常",
+        "表情包",
+        "幽默",
+        "好笑",
+        "多图",
+        "长图",
+        "动图",
+        "截图",
+        "聊天截图",
+        "聊天记录",
+        "连续截图",
+        "吐槽",
+        "网友评论",
+        "段子",
+        "趣味",
+    }
+)
+
+
+@dataclass
+class SimilarHit:
+    """找相似单条命中结果（二轮规格 §3）。"""
+
+    meme: Any
+    distance: int | None = None
+    match_type: Literal["visual", "tag"] = "visual"
+    shared_tags: list[str] = field(default_factory=list)
+
+
+def _is_generic_tag(tag: str, df: int, total_docs: int) -> bool:
+    if tag in _GENERIC_SIMILAR_TAGS:
+        return True
+    if total_docs >= 3 and df >= total_docs:
+        return True
+    if total_docs >= 15 and df > total_docs * 0.5:
+        return True
+    return False
 
 
 def _query_hash_index(
@@ -996,7 +1046,8 @@ def _query_hash_index(
     *,
     dhash: str | None = None,
     exclude_meme_id: int | None = None,
-    max_distance: int = 12,
+    max_distance: int = SIMILAR_VISUAL_MAX_PHASH,
+    max_dhash_distance: int | None = None,
 ) -> list[tuple[int, int]]:
     """调用 imaging 的 hash_index.search_by_hash，返回 [(meme_id, min_distance), ...]（按距离升序）。"""
     from app.services import hash_index
@@ -1005,6 +1056,7 @@ def _query_hash_index(
         phash,
         dhash,
         max_distance=max_distance,
+        max_dhash_distance=max_dhash_distance,
         limit=None,
         exclude_meme_id=exclude_meme_id,
         session=session,
@@ -1046,9 +1098,10 @@ def search_by_image(
     *,
     visible_only: bool = True,
     limit: int = 50,
-    max_distance: int = 12,
+    max_distance: int = IMAGE_SEARCH_MAX_PHASH,
+    max_dhash_distance: int | None = IMAGE_SEARCH_MAX_DHASH,
 ) -> list[tuple[Any, int]]:
-    """15.5 以图搜图：解码校验并用同一套代码计算 phash/dhash，返回 [(Meme, distance), ...]。
+    """15.5 以图搜图（二轮放宽至 phash<=16 / dhash<=12）：解码校验并计算感知哈希，返回 [(Meme, distance), ...]。
 
     非合法图片会抛出 `app.services.image_proc.InvalidImageError`。
     """
@@ -1057,9 +1110,238 @@ def search_by_image(
     decoded = decode_and_validate(image_bytes)
     phash, dhash = compute_hashes(decoded.data)
     hits = _query_hash_index(
-        session, phash, dhash=dhash, exclude_meme_id=None, max_distance=max_distance
+        session,
+        phash,
+        dhash=dhash,
+        exclude_meme_id=None,
+        max_distance=max_distance,
+        max_dhash_distance=max_dhash_distance,
     )
     return _hydrate_similar_hits(session, hits, visible_only=visible_only, limit=limit)
+
+
+def _find_tag_similar_hits(
+    session: Session,
+    *,
+    target_tags: list[str],
+    excluded_ids: set[int],
+    visible_only: bool,
+    limit: int,
+) -> list[SimilarHit]:
+    """第二层：基于 SQLite json_each 与 IDF 加权的标签/主题相似召回。"""
+    if not target_tags or limit <= 0:
+        return []
+
+    status_where = "m.analysis_status = 'success'" if visible_only else "1 = 1"
+    total_docs = int(
+        session.execute(
+            text(f"SELECT COUNT(*) FROM memes AS m WHERE {status_where}")
+        ).scalar_one()
+    )
+    if total_docs <= 1:
+        return []
+
+    tag_params: dict[str, Any] = {}
+    tag_placeholders: list[str] = []
+    for idx, t in enumerate(target_tags):
+        pname = f"st_{idx}"
+        tag_params[pname] = t
+        tag_placeholders.append(f":{pname}")
+    tag_in = ", ".join(tag_placeholders)
+
+    # 计算目标标签在可见语料中的文档频率 df
+    df_rows = session.execute(
+        text(
+            f"SELECT j.value AS tag, COUNT(DISTINCT m.id) AS df "
+            f"FROM memes AS m, json_each(m.tags) AS j "
+            f"WHERE {status_where} AND j.value IN ({tag_in}) "
+            f"GROUP BY j.value"
+        ),
+        tag_params,
+    ).fetchall()
+    df_map: dict[str, int] = {str(r[0]): int(r[1]) for r in df_rows}
+
+    # 查询共享标签的候选梗图（排除自身及已命中视觉项）
+    cand_params = dict(tag_params)
+    ex_clause = ""
+    if excluded_ids:
+        ex_placeholders: list[str] = []
+        for idx, eid in enumerate(sorted(excluded_ids)):
+            pname = f"ex_{idx}"
+            cand_params[pname] = eid
+            ex_placeholders.append(f":{pname}")
+        ex_clause = f" AND m.id NOT IN ({', '.join(ex_placeholders)})"
+
+    cand_rows = session.execute(
+        text(
+            f"SELECT DISTINCT m.id, j.value AS tag, m.posted_at "
+            f"FROM memes AS m, json_each(m.tags) AS j "
+            f"WHERE {status_where} AND j.value IN ({tag_in}){ex_clause}"
+        ),
+        cand_params,
+    ).fetchall()
+    if not cand_rows:
+        return []
+
+    tag_rank = {t: i for i, t in enumerate(target_tags)}
+    shared_by_meme: dict[int, list[str]] = {}
+    posted_by_meme: dict[int, str] = {}
+    for mid_raw, tag_raw, posted_raw in cand_rows:
+        mid = int(mid_raw)
+        tag = str(tag_raw)
+        shared_by_meme.setdefault(mid, []).append(tag)
+        if mid not in posted_by_meme:
+            posted_by_meme[mid] = str(posted_raw or "")
+
+    target_tag_count = len(target_tags)
+    scored: list[tuple[float, int, str, int, list[str]]] = []
+    for mid, shared in shared_by_meme.items():
+        shared_ordered = sorted(set(shared), key=lambda t: tag_rank.get(t, 9999))
+        shared_cnt = len(shared_ordered)
+        non_generic_cnt = sum(
+            1
+            for t in shared_ordered
+            if not _is_generic_tag(t, df_map.get(t, 1), total_docs)
+        )
+        # 准入门槛：需含足够区分度的非泛标签，拒绝纯泛标签组合及「1 泛标签 + 1 普通标签」误召回
+        if non_generic_cnt >= 2:
+            admitted = True
+        elif shared_cnt >= 3 and non_generic_cnt >= 1:
+            admitted = True
+        elif target_tag_count <= 2 and non_generic_cnt >= 1:
+            admitted = True
+        else:
+            admitted = False
+
+        if not admitted:
+            continue
+
+        score = 0.0
+        for t in shared_ordered:
+            df = max(1, df_map.get(t, 1))
+            idf = math.log((total_docs + 1.0) / (df + 0.5))
+            if _is_generic_tag(t, df, total_docs):
+                idf *= 0.25
+            score += idf
+
+        scored.append(
+            (round(score, 9), shared_cnt, posted_by_meme.get(mid, ""), mid, shared_ordered)
+        )
+
+    if not scored:
+        return []
+
+    # 按 IDF 加权总分降序、共同标签数降序、posted_at 降序、id 降序排列
+    scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+    top_scored = scored[:limit]
+
+    ordered_ids = [item[3] for item in top_scored]
+    shared_lookup = {item[3]: item[4] for item in top_scored}
+    memes = _load_memes_in_order(session, ordered_ids)
+
+    return [
+        SimilarHit(
+            meme=m,
+            distance=None,
+            match_type="tag",
+            shared_tags=shared_lookup.get(m.id, []),
+        )
+        for m in memes
+    ]
+
+
+def find_similar_memes_detailed(
+    session: Session,
+    meme_id: int,
+    *,
+    visible_only: bool = True,
+    limit: int = 50,
+    max_distance: int = SIMILAR_VISUAL_MAX_PHASH,
+    max_dhash_distance: int | None = SIMILAR_VISUAL_MAX_DHASH,
+) -> list[SimilarHit] | None:
+    """两层找相似（二轮规格 §3）：
+    1. 视觉相似（match_type="visual"）：遍历目标梗图全部资产，联合 pHash<=16 / dHash<=13 召回。
+    2. 标签相似（match_type="tag"）：用 IDF 加权共享标签补足至 limit，严格过滤泛滥单标签与无关图。
+    梗图不存在或（visible_only=True 时）非 success 返回 None。
+    """
+    from app.models import Meme
+    from app.services import hash_index
+
+    stmt = select(Meme).where(Meme.id == meme_id).options(selectinload(Meme.assets))
+    meme = session.scalars(stmt).first()
+    if meme is None or (visible_only and meme.analysis_status != "success"):
+        return None
+
+    target_tags = list(
+        dict.fromkeys(t for t in (meme.tags or []) if isinstance(t, str) and t)
+    )
+    target_tag_set = set(target_tags)
+
+    # 第一层：全资产视觉相似
+    hashed_assets = [
+        a
+        for a in sorted(meme.assets or [], key=lambda x: (x.sort_order, x.id))
+        if a.phash
+    ]
+    visual_hits: list[SimilarHit] = []
+    if hashed_assets:
+        hash_index.ensure_meme_loaded(meme_id, session=session)
+        # cand_id -> (effective_dist, hash_index_order_rank)
+        best_visual_by_meme: dict[int, tuple[int, int]] = {}
+        for asset in hashed_assets:
+            hits = _query_hash_index(
+                session,
+                asset.phash,
+                dhash=asset.dhash,
+                exclude_meme_id=meme_id,
+                max_distance=max_distance,
+                max_dhash_distance=max_dhash_distance,
+            )
+            for rank_idx, (cand_id, dist) in enumerate(hits):
+                cand_key = (dist, rank_idx)
+                prev = best_visual_by_meme.get(cand_id)
+                if prev is None or cand_key < prev:
+                    best_visual_by_meme[cand_id] = cand_key
+
+        ranked_visual = [
+            (cand_id, key[0])
+            for cand_id, key in sorted(
+                best_visual_by_meme.items(),
+                key=lambda item: (item[1][0], item[1][1], -item[0]),
+            )
+        ]
+        hydrated = _hydrate_similar_hits(
+            session, ranked_visual, visible_only=visible_only, limit=limit
+        )
+        for cand_meme, dist in hydrated:
+            shared = [
+                t
+                for t in dict.fromkeys(cand_meme.tags or [])
+                if t in target_tag_set
+            ]
+            visual_hits.append(
+                SimilarHit(
+                    meme=cand_meme,
+                    distance=dist,
+                    match_type="visual",
+                    shared_tags=shared,
+                )
+            )
+
+    # 第二层：IDF 加权标签相似
+    remaining = limit - len(visual_hits)
+    tag_hits: list[SimilarHit] = []
+    if target_tags and remaining > 0:
+        excluded_ids = {meme_id} | {h.meme.id for h in visual_hits}
+        tag_hits = _find_tag_similar_hits(
+            session,
+            target_tags=target_tags,
+            excluded_ids=excluded_ids,
+            visible_only=visible_only,
+            limit=remaining,
+        )
+
+    return visual_hits + tag_hits
 
 
 def find_similar_memes(
@@ -1068,32 +1350,24 @@ def find_similar_memes(
     *,
     visible_only: bool = True,
     limit: int = 50,
-    max_distance: int = 12,
+    max_distance: int = SIMILAR_VISUAL_MAX_PHASH,
+    max_dhash_distance: int | None = SIMILAR_VISUAL_MAX_DHASH,
 ) -> list[tuple[Any, int]] | None:
-    """15.5 找相似：用封面哈希查询（排除自身）。梗图不存在或不可见返回 None。"""
-    from app.models import Meme, MemeAsset
-
-    meme = session.get(Meme, meme_id)
-    if meme is None or (visible_only and meme.analysis_status != "success"):
-        return None
-
-    cover = session.scalars(
-        select(MemeAsset)
-        .where(MemeAsset.meme_id == meme_id)
-        .order_by(MemeAsset.sort_order.asc())
-        .limit(1)
-    ).first()
-    if cover is None or not cover.phash:
-        return []
-
-    hits = _query_hash_index(
+    """15.5 找相似兼容入口：内部委托 find_similar_memes_detailed，标签命中 distance 用 99 兜底。"""
+    detailed = find_similar_memes_detailed(
         session,
-        cover.phash,
-        dhash=cover.dhash,
-        exclude_meme_id=meme_id,
+        meme_id,
+        visible_only=visible_only,
+        limit=limit,
         max_distance=max_distance,
+        max_dhash_distance=max_dhash_distance,
     )
-    return _hydrate_similar_hits(session, hits, visible_only=visible_only, limit=limit)
+    if detailed is None:
+        return None
+    return [
+        (hit.meme, hit.distance if hit.distance is not None else 99)
+        for hit in detailed
+    ]
 
 
 # ---------------------------------------------------------------------------

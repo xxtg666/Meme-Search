@@ -406,6 +406,101 @@ class TestHashIndexOperations:
         after_remove = hi.search_by_hash(query_hex, limit=100)
         assert all(r.meme_id != m0_id for r in after_remove)
 
+    def test_joint_phash_dhash_search_and_ranking(self) -> None:
+        idx = hi.HashIndex(bind_current_db=False)
+        q_p = 0x0000_0000_0000_0000
+        q_d = 0x0000_0000_0000_0000
+        q_p_hex = f"{q_p:016x}"
+        q_d_hex = f"{q_d:016x}"
+
+        def _bits(k: int) -> str:
+            return f"{(1 << k) - 1:016x}"
+
+        # meme 1: p_dist=14 (<=16), d_dist=11 (<=13) -> eff=11, key=(11, 14, 11, -1)
+        idx.add_asset(1, 1, _bits(14), _bits(11))
+        # meme 2: p_dist=18 (>16), d_dist=11 (<=13) -> dHash-only hit! eff=11, key=(11, 18, 11, -2)
+        idx.add_asset(2, 2, _bits(18), _bits(11))
+        # meme 3: p_dist=15 (<=16), d_dist=14 (>13) -> pHash-only hit! eff=p_dist=15 (NOT 14), key=(15, 15, 14, -3)
+        idx.add_asset(3, 3, _bits(15), _bits(14))
+        # meme 4: p_dist=18 (>16), d_dist=15 (>13) -> should NOT match
+        idx.add_asset(4, 4, _bits(18), _bits(15))
+        # meme 5: identical distances to meme 1 (14, 11), higher meme_id -> sorts before meme 1 via -meme_id
+        idx.add_asset(5, 5, _bits(14), _bits(11))
+
+        # 1) Legacy mode (max_dhash_distance=None): only p_dist <= 16 matches (memes 5, 1, 3)
+        legacy = idx.search_by_hash(q_p_hex, q_d_hex, max_distance=16)
+        assert [(m.meme_id, m.distance) for m in legacy] == [(5, 14), (1, 14), (3, 15)]
+
+        # 2) Joint mode (max_distance=16, max_dhash_distance=13): meme 2 included via dHash, ranked by (eff, p, d, -id)
+        joint = idx.search_by_hash(q_p_hex, q_d_hex, max_distance=16, max_dhash_distance=13)
+        assert [(m.meme_id, m.distance) for m in joint] == [
+            (5, 11),
+            (1, 11),
+            (2, 11),
+            (3, 15),
+        ]
+
+        # 3) Joint mode without q_dhash (dhash=None): cannot match via dHash; only p_dist <= 16 matches
+        no_dhash = idx.search_by_hash(q_p_hex, None, max_distance=16, max_dhash_distance=13)
+        assert [(m.meme_id, m.distance) for m in no_dhash] == [(5, 14), (1, 14), (3, 15)]
+
+    def test_fallback_reload_when_db_has_unloaded_assets(self, db: Session) -> None:
+        hi.clear()
+
+        def _insert_meme(idx_num: int, p_hex: str, d_hex: str) -> tuple[int, int]:
+            sha = f"{idx_num:064x}"
+            meme = Meme(
+                source_type="upload",
+                group_hash=sha,
+                analysis_status="success",
+                title=f"fallback-{idx_num}",
+                description="desc",
+                tags=["tag"],
+            )
+            db.add(meme)
+            db.flush()
+            asset = MemeAsset(
+                meme_id=meme.id,
+                sort_order=0,
+                filename=f"fb_{idx_num}.png",
+                mime_type="image/png",
+                is_animated=False,
+                width=100,
+                height=100,
+                file_size=100,
+                sha256=sha,
+                phash=p_hex,
+                dhash=d_hex,
+            )
+            db.add(asset)
+            db.commit()
+            return meme.id, asset.id
+
+        # Insert meme A and explicitly load index (memory count = 1)
+        m_a, _ = _insert_meme(1, "0000000000000000", "0000000000000000")
+        assert hi.load_from_db(session=db) == 1
+
+        # Insert meme B (p_dist=14, d_dist=11) directly into DB WITHOUT calling hi.add_asset
+        p_14 = f"{(1 << 14) - 1:016x}"
+        d_11 = f"{(1 << 11) - 1:016x}"
+        m_b, a_b = _insert_meme(2, p_14, d_11)
+
+        # search_by_hash should detect DB grew and auto-reload meme B
+        hits = hi.search_by_hash(
+            "0000000000000000",
+            "0000000000000000",
+            max_distance=16,
+            max_dhash_distance=13,
+            exclude_meme_id=m_a,
+            session=db,
+        )
+        assert [(h.meme_id, h.distance) for h in hits] == [(m_b, 11)]
+        assert hi.ensure_asset_loaded(a_b, session=db) is True
+
+        # find_similar_for_meme with max_dhash_distance should also find m_a from m_b
+        sim_b = hi.find_similar_for_meme(m_b, max_distance=16, max_dhash_distance=13, session=db)
+        assert [(h.meme_id, h.distance) for h in sim_b] == [(m_a, 11)]
+
 
 class TestAnimatedPreview:
     def test_large_gif_generates_preview_and_discard_conditions(self) -> None:

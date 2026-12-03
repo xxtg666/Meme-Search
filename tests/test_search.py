@@ -508,3 +508,358 @@ class TestSearchExecution:
         assert m1.id not in sim_ids  # 找相似排除自身
         assert m2.id in sim_ids
         assert find_similar_memes(db, m_pending.id, visible_only=True) is None
+
+    def test_find_similar_detailed_visual_dhash_multi_asset_and_lazy_reload(
+        self, db: Session
+    ):
+        from app.services import hash_index
+        from app.services.search_engine import (
+            SimilarHit,
+            find_similar_memes_detailed,
+        )
+
+        # 构造目标多图梗图：封面图哈希偏远，第 2 张图与候选图满足联合距离（phash=14/dhash=11 与 phash=22/dhash=11）
+        def flip_bits(hex_str: str, n_bits: int) -> str:
+            val = int(hex_str, 16)
+            mask = (1 << n_bits) - 1
+            return f"{(val ^ mask):016x}"
+
+        base_p = "0f0f0f0f0f0f0f0f"
+        base_d = "f0f0f0f0f0f0f0f0"
+        far_h = "aaaaaaaaaaaaaaaa"
+
+        m_target = _seed_meme(
+            db,
+            idx=1,
+            title="多图目标",
+            description="描述",
+            tags=["物理", "冷门梗", "日常"],
+            asset_count=2,
+        )
+        m_cover_far = _seed_meme(
+            db,
+            idx=2,
+            title="模板同款聊天截图",
+            description="描述",
+            tags=["物理", "搞笑"],
+        )
+        m_dhash_only = _seed_meme(
+            db,
+            idx=3,
+            title="dHash 救回相似图",
+            description="描述",
+            tags=["其他"],
+        )
+        m_unrelated = _seed_meme(
+            db,
+            idx=4,
+            title="完全无关图",
+            description="描述",
+            tags=["无关标签"],
+        )
+
+        # 目标第 1 张（封面）无关，第 2 张为 base_p/base_d
+        m_target.assets[0].phash, m_target.assets[0].dhash = far_h, far_h
+        m_target.assets[1].phash, m_target.assets[1].dhash = base_p, base_d
+        # m_cover_far: p_dist=14, d_dist=11 -> 有效距离 11
+        m_cover_far.assets[0].phash = flip_bits(base_p, 14)
+        m_cover_far.assets[0].dhash = flip_bits(base_d, 11)
+        # m_dhash_only: p_dist=22 (>16), d_dist=12 (<=13) -> dHash 命中，有效距离 12
+        m_dhash_only.assets[0].phash = flip_bits(base_p, 22)
+        m_dhash_only.assets[0].dhash = flip_bits(base_d, 12)
+        # m_unrelated: p_dist=32, d_dist=32 -> 不命中
+        m_unrelated.assets[0].phash = flip_bits(base_p, 32)
+        m_unrelated.assets[0].dhash = flip_bits(base_d, 32)
+        db.commit()
+
+        # 刻意清空内存索引，验证 ensure_meme_loaded 会自动兜底重载 DB
+        hash_index.clear()
+        hits = find_similar_memes_detailed(db, m_target.id)
+        assert hits is not None
+        assert len(hits) == 2
+        assert all(isinstance(h, SimilarHit) and h.match_type == "visual" for h in hits)
+        assert [h.meme.id for h in hits] == [m_cover_far.id, m_dhash_only.id]
+        assert hits[0].distance == 11
+        assert hits[0].shared_tags == ["物理"]
+        assert hits[1].distance == 12
+        assert hits[1].shared_tags == []
+
+    def test_find_similar_detailed_idf_tag_layer_and_no_false_recalls(
+        self, db: Session
+    ):
+        from app.services import hash_index
+        from app.services.search_engine import (
+            find_similar_memes,
+            find_similar_memes_detailed,
+        )
+
+        # 所有图片赋予彼此完全不相似的哈希，隔离纯标签相似层与视觉优先顺序
+        distinct_hashes = [
+            "0000000000000000",
+            "ffffffffffffffff",
+            "0f0f0f0f0f0f0f0f",
+            "f0f0f0f0f0f0f0f0",
+            "00ff00ff00ff00ff",
+            "ff00ff00ff00ff00",
+            "3333333333333333",
+            "cccccccccccccccc",
+            "0000ffff0000ffff",
+            "ffff0000ffff0000",
+        ]
+
+        m_target = _seed_meme(
+            db,
+            idx=1,
+            title="物理学圣手",
+            description="描述",
+            tags=["物理学圣手", "量子力学", "科普", "高校", "搞笑", "聊天截图", "表情包", "自嘲"],
+        )
+        m_rare_2 = _seed_meme(
+            db,
+            idx=2,
+            title="同系列冷门梗",
+            description="描述",
+            tags=["物理学圣手", "量子力学", "其他"],
+        )
+        m_common_non_generic_2 = _seed_meme(
+            db,
+            idx=3,
+            title="高频主题双命中",
+            description="描述",
+            tags=["科普", "高校", "随便"],
+        )
+        m_generic_only_2 = _seed_meme(
+            db,
+            idx=4,
+            title="仅共享纯泛标签",
+            description="描述",
+            tags=["聊天截图", "搞笑", "猫猫"],
+        )
+        m_generic_plus_one = _seed_meme(
+            db,
+            idx=5,
+            title="一泛一普无关梗",
+            description="描述",
+            tags=["表情包", "自嘲", "服务器"],
+        )
+        m_zero = _seed_meme(
+            db,
+            idx=6,
+            title="零共同标签",
+            description="描述",
+            tags=["二次元", "游戏"],
+        )
+        # 再放 2 个带高频主题标签的背景样本拉高“科普/高校”的文档频率，验证冷门双标签 IDF 排名高于高频双标签
+        m_bg1 = _seed_meme(
+            db, idx=7, title="背景1", description="描述", tags=["科普", "高校", "甲"]
+        )
+        m_bg2 = _seed_meme(
+            db, idx=8, title="背景2", description="描述", tags=["科普", "高校", "乙"]
+        )
+        # 视觉命中项：也共享 2 个标签，应排在最前且不在标签层重复出现
+        m_visual = _seed_meme(
+            db,
+            idx=9,
+            title="同底图视觉命中",
+            description="描述",
+            tags=["物理学圣手", "量子力学"],
+        )
+
+        all_memes = [
+            m_target,
+            m_rare_2,
+            m_common_non_generic_2,
+            m_generic_only_2,
+            m_generic_plus_one,
+            m_zero,
+            m_bg1,
+            m_bg2,
+            m_visual,
+        ]
+        for m, h in zip(all_memes, distinct_hashes):
+            m.assets[0].phash = h
+            m.assets[0].dhash = h
+        # 让 m_visual 与 m_target 视觉距离 = 0
+        m_visual.assets[0].phash = distinct_hashes[0]
+        m_visual.assets[0].dhash = distinct_hashes[0]
+        db.commit()
+        hash_index.load_from_db(db)
+
+        hits = find_similar_memes_detailed(db, m_target.id)
+        assert hits is not None
+        hit_ids = [h.meme.id for h in hits]
+        # 1) 视觉命中排第一，且不重复
+        assert hits[0].meme.id == m_visual.id
+        assert hits[0].match_type == "visual"
+        assert hits[0].distance == 0
+        assert hit_ids.count(m_visual.id) == 1
+        # 2) 标签层中冷门双标签（m_rare_2）IDF 分高于高频主题双命中（m_common_non_generic_2）
+        tag_hits = [h for h in hits if h.match_type == "tag"]
+        assert tag_hits[0].meme.id == m_rare_2.id
+        assert tag_hits[0].distance is None
+        assert tag_hits[0].shared_tags == ["物理学圣手", "量子力学"]
+        assert m_common_non_generic_2.id in [h.meme.id for h in tag_hits[1:]]
+        # 3) 纯泛标签双命中（聊天截图+搞笑）、1泛+1普（表情包+自嘲）与零共同标签均绝不误召回
+        assert m_generic_only_2.id not in hit_ids
+        assert m_generic_plus_one.id not in hit_ids
+        assert m_zero.id not in hit_ids
+
+        # 兼容旧接口：标签命中 distance 兜底为 99
+        compat = find_similar_memes(db, m_target.id)
+        assert compat is not None
+        assert compat[0] == (m_visual, 0)
+        assert compat[1][0].id == m_rare_2.id and compat[1][1] == 99
+
+        # 测试目标标签数 <= 2 的准入规则：单冷门标签命中允许，单泛滥标签（搞笑）拒绝
+        m_short_target = _seed_meme(
+            db, idx=10, title="少标签目标", description="描述", tags=["牛顿苹果", "搞笑"]
+        )
+        m_short_rare = _seed_meme(
+            db, idx=11, title="单冷门命中", description="描述", tags=["牛顿苹果", "物理"]
+        )
+        m_short_target.assets[0].phash = "5555555555555555"
+        m_short_target.assets[0].dhash = "5555555555555555"
+        m_short_rare.assets[0].phash = "aaaaaaaaaaaaaaaa"
+        m_short_rare.assets[0].dhash = "aaaaaaaaaaaaaaaa"
+        db.commit()
+        hash_index.load_from_db(db)
+
+        short_hits = find_similar_memes_detailed(db, m_short_target.id)
+        assert short_hits is not None
+        short_ids = [h.meme.id for h in short_hits]
+        assert short_ids == [m_short_rare.id]
+        assert short_hits[0].match_type == "tag"
+        assert short_hits[0].shared_tags == ["牛顿苹果"]
+
+    def test_small_corpus_core_series_not_penalized_and_unrelated_filtered(
+        self, db: Session
+    ):
+        """复现 7 条小样本真实库场景：核心系列词（4/7）不被误判为泛标签，无关梗与纯泛标签不误召回。"""
+        from app.services import hash_index
+        from app.services.search_engine import find_similar_memes_detailed
+
+        hashes = [
+            "0000000000000000",
+            "ffffffffffffffff",
+            "0f0f0f0f0f0f0f0f",
+            "f0f0f0f0f0f0f0f0",
+            "00ff00ff00ff00ff",
+            "ff00ff00ff00ff00",
+            "3333333333333333",
+        ]
+        m_srv = _seed_meme(
+            db,
+            idx=1,
+            title="确诊为：服务器",
+            description="描述",
+            tags=["表情包", "自嘲", "服务器", "程序员"],
+        )
+        m_phys_1 = _seed_meme(
+            db,
+            idx=2,
+            title="物理学圣手",
+            description="描述",
+            tags=["在线问诊", "物理", "聊天截图", "搞笑"],
+        )
+        m_phys_2 = _seed_meme(
+            db,
+            idx=3,
+            title="来院拔磁感线",
+            description="描述",
+            tags=["物理", "磁感线", "聊天截图", "搞笑"],
+        )
+        m_med_1 = _seed_meme(
+            db,
+            idx=4,
+            title="在线问诊甲",
+            description="描述",
+            tags=["在线问诊", "医疗", "聊天截图", "搞笑"],
+        )
+        m_med_2 = _seed_meme(
+            db,
+            idx=5,
+            title="磁感线扎人事件",
+            description="描述",
+            tags=["在线问诊", "物理", "医疗", "聊天截图", "搞笑"],
+        )
+        m_med_3 = _seed_meme(
+            db,
+            idx=6,
+            title="夸张问诊A",
+            description="描述",
+            tags=["在线问诊", "夸张", "聊天截图", "搞笑"],
+        )
+        m_med_4 = _seed_meme(
+            db,
+            idx=7,
+            title="当代夸张式问诊",
+            description="描述",
+            tags=["在线问诊", "医疗", "夸张", "聊天截图", "搞笑", "表情包", "自嘲"],
+        )
+
+        for m, h in zip(
+            [m_srv, m_phys_1, m_phys_2, m_med_1, m_med_2, m_med_3, m_med_4], hashes
+        ):
+            m.assets[0].phash = h
+            m.assets[0].dhash = h
+        db.commit()
+        hash_index.load_from_db(db)
+
+        # 1) 无关的「确诊为：服务器」不因 ['表情包', '自嘲'] 召回「当代夸张式问诊」
+        srv_hits = find_similar_memes_detailed(db, m_srv.id)
+        assert srv_hits == []
+
+        # 2) 「当代夸张式问诊」不误召回「确诊为：服务器」，且同系列问诊梗精准召回
+        med4_hits = find_similar_memes_detailed(db, m_med_4.id)
+        assert med4_hits is not None
+        med4_ids = [h.meme.id for h in med4_hits]
+        assert m_srv.id not in med4_ids
+        assert m_phys_2.id not in med4_ids  # 仅共享 ['聊天截图', '搞笑'] 不误召回
+        assert m_med_1.id in med4_ids
+        assert m_med_2.id in med4_ids
+        assert m_med_3.id in med4_ids
+
+        # 3) 「来院拔磁感线」不因纯泛标签 ['聊天截图', '搞笑'] 召回「当代夸张式问诊」，但能召回同物理系列的「物理学圣手」/「磁感线扎人事件」
+        phys2_hits = find_similar_memes_detailed(db, m_phys_2.id)
+        assert phys2_hits is not None
+        phys2_ids = [h.meme.id for h in phys2_hits]
+        assert m_med_4.id not in phys2_ids
+        assert m_phys_1.id in phys2_ids
+        assert m_med_2.id in phys2_ids
+
+    def test_search_by_image_relaxed_phash_and_dhash_thresholds(self, db: Session):
+        import io
+        from PIL import Image, ImageDraw
+        from app.services import hash_index
+        from app.services.image_proc import compute_hashes
+        from app.services.search_engine import search_by_image
+
+        img = Image.new("RGB", (128, 128), color=(230, 230, 230))
+        d = ImageDraw.Draw(img)
+        d.rectangle((10, 10, 90, 90), fill=(30, 80, 200))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        query_bytes = buf.getvalue()
+        q_phash, q_dhash = compute_hashes(query_bytes)
+
+        def flip_bits(hex_str: str, n_bits: int) -> str:
+            return f"{(int(hex_str, 16) ^ ((1 << n_bits) - 1)):016x}"
+
+        m_phash15 = _seed_meme(db, idx=1, title="压缩图p15", description="描述", tags=["a"])
+        m_dhash11 = _seed_meme(db, idx=2, title="截图d11", description="描述", tags=["b"])
+        m_far = _seed_meme(db, idx=3, title="无关图", description="描述", tags=["c"])
+
+        m_phash15.assets[0].phash = flip_bits(q_phash, 15)
+        m_phash15.assets[0].dhash = flip_bits(q_dhash, 25)
+        m_dhash11.assets[0].phash = flip_bits(q_phash, 24)
+        m_dhash11.assets[0].dhash = flip_bits(q_dhash, 11)
+        m_far.assets[0].phash = flip_bits(q_phash, 30)
+        m_far.assets[0].dhash = flip_bits(q_dhash, 30)
+        db.commit()
+        hash_index.load_from_db(db)
+
+        res = search_by_image(db, query_bytes)
+        assert [(m.id, dist) for m, dist in res] == [
+            (m_dhash11.id, 11),
+            (m_phash15.id, 15),
+        ]

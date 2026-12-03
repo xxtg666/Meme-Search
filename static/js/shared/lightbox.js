@@ -1,13 +1,11 @@
 /**
- * Shared Lightbox viewer (Spec 19.6 & 19.7):
- * - Full image display, multi-image prev/next (buttons, ArrowLeft/ArrowRight, touch swipe) & bottom thumbnail strip
- * - Mouse wheel zoom, pinch-to-zoom, pan drag, double-click zoom toggle
- * - Spoiler / NSFW blur gate inside lightbox
- * - Sidebar with full metadata, highlighted text, clickable tags, copy/download/stitch/similar actions
- * - Esc or backdrop click to close
+ * Shared Lightbox viewer (Round 4):
+ * - Top pure linear SVG icon action toolbar placed directly ABOVE title (desktop & mobile)
+ * - Zero Emoji, zero original external links, zero source channel name
+ * - Multi-image prev/next (buttons, ArrowLeft/ArrowRight, swipe), wheel/pinch zoom, pan drag, spoiler/NSFW gate
  */
 
-import { el, clear, highlightText, showToast } from './dom.js';
+import { el, clear, highlightText, showToast, createSvgIcon } from './dom.js';
 import { formatLocalTime, formatRelativeTime } from './format.js';
 import { copyAssetImage, copyText, downloadUrl, stitchAndOutput } from './clipboard.js';
 
@@ -22,6 +20,42 @@ export function closeLightbox() {
     activeCleanup = null;
     fn();
   }
+}
+
+/**
+ * Build a pure linear SVG icon action button for the lightbox/share top toolbar.
+ * @param {string} iconName
+ * @param {string} label
+ * @param {{ primary?: boolean, href?: string }} [opts]
+ */
+function buildIconAction(iconName, label, opts = {}) {
+  const cls = opts.primary
+    ? 'ms-lightbox__action-btn ms-lightbox__action-btn--primary'
+    : 'ms-lightbox__action-btn';
+  if (opts.href) {
+    return el(
+      'a',
+      {
+        class: cls,
+        href: opts.href,
+        target: '_blank',
+        rel: 'noopener',
+        title: label,
+        'aria-label': label,
+      },
+      [createSvgIcon(iconName, 17)]
+    );
+  }
+  return el(
+    'button',
+    {
+      type: 'button',
+      class: cls,
+      title: label,
+      'aria-label': label,
+    },
+    [createSvgIcon(iconName, 17)]
+  );
 }
 
 /**
@@ -56,18 +90,22 @@ export function openLightbox(meme, options = {}) {
   const zoomOutBtn = el('button', { type: 'button', class: 'ms-lightbox__icon-btn', title: '缩小', text: '−' });
   const zoomResetBtn = el('button', { type: 'button', class: 'ms-lightbox__icon-btn', title: '重置缩放', text: '1:1' });
   const zoomInBtn = el('button', { type: 'button', class: 'ms-lightbox__icon-btn', title: '放大', text: '+' });
-  const closeBtn = el('button', { type: 'button', class: 'ms-lightbox__icon-btn', title: '关闭 (Esc)', text: '✕' });
+  const closeBtn = el(
+    'button',
+    { type: 'button', class: 'ms-lightbox__icon-btn', title: '关闭 (Esc)', 'aria-label': '关闭' },
+    [createSvgIcon('close', 16)]
+  );
 
   const topbar = el('div', { class: 'ms-lightbox__topbar' }, [
     counterEl,
     el('div', { class: 'ms-lightbox__controls' }, [zoomOutBtn, zoomResetBtn, zoomInBtn, closeBtn]),
   ]);
 
-  const imgEl = el('img', { class: 'ms-lightbox__img', alt: meme.title || '梗图' });
+  const imgEl = el('img', { class: 'ms-lightbox__img', alt: meme.title || '吊图' });
   const sensitiveLabel = meme.is_nsfw && meme.is_spoiler ? 'NSFW · 剧透' : meme.is_nsfw ? 'NSFW 敏感内容' : '剧透内容';
   const gateBtn = el('button', { type: 'button', class: 'ms-lightbox__sensitive-gate' }, [
     el('strong', { text: sensitiveLabel }),
-    el('span', { style: { fontSize: '0.82rem', opacity: '0.8' }, text: '点击解除模糊查看原图' }),
+    el('span', { style: { fontSize: '0.82rem', opacity: '0.82' }, text: '点击解除模糊查看原图' }),
   ]);
 
   const viewport = el('div', { class: 'ms-lightbox__viewport' }, [imgEl, gateBtn]);
@@ -76,12 +114,14 @@ export function openLightbox(meme, options = {}) {
     type: 'button',
     class: 'ms-lightbox__nav ms-lightbox__nav--prev',
     title: '上一张 (←)',
+    'aria-label': '上一张',
     text: '‹',
   });
   const nextBtn = el('button', {
     type: 'button',
     class: 'ms-lightbox__nav ms-lightbox__nav--next',
     title: '下一张 (→)',
+    'aria-label': '下一张',
     text: '›',
   });
 
@@ -92,7 +132,63 @@ export function openLightbox(meme, options = {}) {
   }
   const stageWrap = el('div', { class: 'ms-lightbox__stage-wrap' }, stageChildren);
 
-  // Sidebar
+  // Top Pure Linear SVG Icon Toolbar (Placed ABOVE Title on Desktop & Mobile)
+  const sharePath = meme.share_url || `/m/${meme.id}`;
+  const copyImgBtn = buildIconAction('copy', '复制当前图', { primary: true });
+  const downloadBtn = buildIconAction('download', '下载原图');
+  const copyLinkBtn = buildIconAction('link', '复制图片链接');
+  const copyShareBtn = buildIconAction('share', '复制分享链接');
+  const openShareLink = buildIconAction('external', '打开独立分享页', { href: sharePath });
+
+  const toolbarButtons = [copyImgBtn, downloadBtn, copyLinkBtn, copyShareBtn, openShareLink];
+
+  if (meme.text_content) {
+    const copyOcrBtn = buildIconAction('text', '复制图中文字');
+    copyOcrBtn.addEventListener('click', async () => {
+      const ok = await copyText(meme.text_content);
+      showToast(ok ? '图中文字已复制' : '复制失败', ok ? 'success' : 'error');
+    });
+    toolbarButtons.push(copyOcrBtn);
+  }
+
+  if (options.onFindSimilar) {
+    const simBtn = buildIconAction('similar', '找相似');
+    simBtn.addEventListener('click', () => {
+      closeLightbox();
+      options.onFindSimilar(meme);
+    });
+    toolbarButtons.push(simBtn);
+  }
+
+  if (assets.length > 1) {
+    const stitchCopyBtn = buildIconAction('stitch-copy', '拼成长图并复制');
+    const stitchDlBtn = buildIconAction('stitch-download', '拼成长图并下载');
+    stitchCopyBtn.addEventListener('click', async () => {
+      stitchCopyBtn.disabled = true;
+      try {
+        await stitchAndOutput(assets, { mode: 'copy', filename: `meme-${meme.id}-long.png` });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '拼接长图失败', 'error');
+      } finally {
+        stitchCopyBtn.disabled = false;
+      }
+    });
+    stitchDlBtn.addEventListener('click', async () => {
+      stitchDlBtn.disabled = true;
+      try {
+        await stitchAndOutput(assets, { mode: 'download', filename: `meme-${meme.id}-long.png` });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '拼接长图失败', 'error');
+      } finally {
+        stitchDlBtn.disabled = false;
+      }
+    });
+    toolbarButtons.push(stitchCopyBtn, stitchDlBtn);
+  }
+
+  const iconToolbar = el('div', { class: 'ms-icon-toolbar', role: 'toolbar', 'aria-label': '图片操作' }, toolbarButtons);
+
+  // Sidebar Content: Icon Toolbar -> Title -> Meta -> OCR -> Description -> Tags
   const titleEl = el('h2', { class: 'ms-lightbox__title' }, [
     highlightText(meme.title || `#${meme.id}`, highlightTerms),
   ]);
@@ -106,14 +202,11 @@ export function openLightbox(meme, options = {}) {
       })
     );
   }
-  if (meme.source && meme.source.name) {
-    metaItems.push(el('span', { text: `来源：${meme.source.name}` }));
-  }
   const dimSpan = el('span');
   metaItems.push(dimSpan);
   const metaRow = el('div', { class: 'ms-lightbox__meta' }, metaItems);
 
-  const sidebarParts = [titleEl, metaRow];
+  const sidebarParts = [iconToolbar, titleEl, metaRow];
 
   if (meme.text_content) {
     sidebarParts.push(
@@ -155,88 +248,11 @@ export function openLightbox(meme, options = {}) {
     });
     sidebarParts.push(
       el('div', {}, [
-        el('div', { class: 'ms-lightbox__section-label', text: '标签' }),
+        el('div', { class: 'ms-lightbox__section-label', text: `标签（共 ${meme.tags.length} 个）` }),
         tagList,
       ])
     );
   }
-
-  const linksRow = el('div', { class: 'ms-lightbox__meta' });
-  const sourceHref = meme.discord_url || meme.original_url;
-  if (sourceHref) {
-    linksRow.appendChild(
-      el('a', {
-        href: sourceHref,
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        text: meme.discord_url ? '打开原消息链接 ↗' : '打开原始图片链接 ↗',
-      })
-    );
-  }
-  const sharePath = meme.share_url || `/m/${meme.id}`;
-  linksRow.appendChild(
-    el('a', {
-      href: sharePath,
-      target: '_blank',
-      rel: 'noopener',
-      text: '打开独立分享页 ↗',
-    })
-  );
-  sidebarParts.push(linksRow);
-
-  // Action buttons
-  const copyImgBtn = el('button', { type: 'button', class: 'ms-btn ms-btn--primary', text: '复制当前图' });
-  const downloadBtn = el('button', { type: 'button', class: 'ms-btn', text: '下载原图' });
-  const copyLinkBtn = el('button', { type: 'button', class: 'ms-btn', text: '复制图片链接' });
-  const copyShareBtn = el('button', { type: 'button', class: 'ms-btn', text: '复制分享链接' });
-
-  const actionButtons = [copyImgBtn, downloadBtn, copyLinkBtn, copyShareBtn];
-
-  if (meme.text_content) {
-    const copyOcrBtn = el('button', { type: 'button', class: 'ms-btn', text: '复制图中文字' });
-    copyOcrBtn.addEventListener('click', async () => {
-      const ok = await copyText(meme.text_content);
-      showToast(ok ? '图中文字已复制' : '复制失败', ok ? 'success' : 'error');
-    });
-    actionButtons.push(copyOcrBtn);
-  }
-
-  if (options.onFindSimilar) {
-    const simBtn = el('button', { type: 'button', class: 'ms-btn', text: '找相似梗图' });
-    simBtn.addEventListener('click', () => {
-      closeLightbox();
-      options.onFindSimilar(meme);
-    });
-    actionButtons.push(simBtn);
-  }
-
-  if (assets.length > 1) {
-    const stitchCopyBtn = el('button', { type: 'button', class: 'ms-btn', text: '拼成长图并复制' });
-    const stitchDlBtn = el('button', { type: 'button', class: 'ms-btn', text: '拼成长图并下载' });
-    stitchCopyBtn.addEventListener('click', async () => {
-      stitchCopyBtn.disabled = true;
-      try {
-        await stitchAndOutput(assets, { mode: 'copy', filename: `meme-${meme.id}-long.png` });
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '拼接长图失败', 'error');
-      } finally {
-        stitchCopyBtn.disabled = false;
-      }
-    });
-    stitchDlBtn.addEventListener('click', async () => {
-      stitchDlBtn.disabled = true;
-      try {
-        await stitchAndOutput(assets, { mode: 'download', filename: `meme-${meme.id}-long.png` });
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '拼接长图失败', 'error');
-      } finally {
-        stitchDlBtn.disabled = false;
-      }
-    });
-    actionButtons.push(stitchCopyBtn, stitchDlBtn);
-  }
-
-  sidebarParts.push(el('div', { class: 'ms-lightbox__actions' }, actionButtons));
 
   const sidebar = el('aside', { class: 'ms-lightbox__sidebar' }, sidebarParts);
   const root = el('div', { class: 'ms-lightbox', role: 'dialog', 'aria-modal': 'true' }, [stageWrap, sidebar]);

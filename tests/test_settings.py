@@ -339,15 +339,32 @@ def test_database_pragmas_fts_triggers_and_template_rendering(
     db.commit()
     assert db.execute(text("SELECT count(*) FROM memes_fts WHERE rowid = :id"), {"id": m.id}).scalar() == 1
 
-    # 静态文件一年 immutable 缓存头
+    # 静态文件缓存策略：/uploads 与 /thumbs 一年 immutable；/static 为 no-cache 且保留 ETag/304 协商缓存
     upload_sample = paths().uploads_dir / "sample_test.png"
     upload_sample.write_bytes(b"\x89PNG\r\n\x1a\n")
+    thumb_sample = paths().thumbs_dir / "sample_test.webp"
+    thumb_sample.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
     app = create_app(enable_background_workers=False)
     with TestClient(app) as c:
         up_resp = c.get("/uploads/sample_test.png")
         assert up_resp.status_code == 200
         assert "immutable" in up_resp.headers.get("cache-control", "")
         assert "31536000" in up_resp.headers.get("cache-control", "")
+
+        th_resp = c.get("/thumbs/sample_test.webp")
+        assert th_resp.status_code == 200
+        assert "immutable" in th_resp.headers.get("cache-control", "")
+        assert "31536000" in th_resp.headers.get("cache-control", "")
+
+        if (paths().static_dir / "js" / "shared" / "lightbox.js").is_file():
+            st_resp = c.get("/static/js/shared/lightbox.js")
+            assert st_resp.status_code == 200
+            assert st_resp.headers.get("cache-control") == "no-cache"
+            etag = st_resp.headers.get("etag")
+            assert etag
+            st_304 = c.get("/static/js/shared/lightbox.js", headers={"If-None-Match": etag})
+            assert st_304.status_code == 304
+            assert st_304.headers.get("cache-control") == "no-cache"
 
     # 模板渲染：若是 share.html 存在，验证转义与防注入（或临时验证 render_template 逻辑）
     if (paths().templates_dir / "share.html").is_file():

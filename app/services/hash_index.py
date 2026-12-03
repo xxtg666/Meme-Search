@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 from typing import NamedTuple
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -64,36 +64,84 @@ class HashIndex:
         self._assets: dict[int, IndexedAsset] = {}
         self._by_meme: dict[int, set[int]] = {}
         self._bind_current_db = bind_current_db
-        self._db_path: Path | None = None
+        self._db_key: str | None = None
+        self._observed_db_sig: tuple[int, int] = (0, 0)
+
+    def _resolve_db_key_unlocked(self, session: Session | None = None) -> tuple[str, bool]:
+        """Return `(db_key, can_query)` normalized to resolved path for both `session` and `paths().db_path`."""
+        if session is not None:
+            bind = session.get_bind()
+            url = getattr(bind, "url", None)
+            if url is not None:
+                db_file = getattr(url, "database", None)
+                if db_file and db_file != ":memory:":
+                    p = Path(db_file).resolve()
+                    return str(p), p.is_file()
+                return str(url), True
+            return f"session:{id(bind)}", True
+        from app.settings import paths
+
+        cur_db = paths().db_path.resolve()
+        return str(cur_db), cur_db.is_file()
+
+    def _peek_db_sig_unlocked(self, session: Session | None = None) -> tuple[int, int] | None:
+        from sqlalchemy.exc import OperationalError
+
+        from app.models import MemeAsset
+
+        _, can_query = self._resolve_db_key_unlocked(session)
+        if not can_query:
+            return (0, 0)
+        try:
+            with _use_session(session) as db:
+                row = db.execute(
+                    select(
+                        func.count(MemeAsset.id),
+                        func.coalesce(func.max(MemeAsset.id), 0),
+                    ).where(
+                        MemeAsset.phash.is_not(None),
+                        MemeAsset.dhash.is_not(None),
+                    )
+                ).one()
+                return (int(row[0] or 0), int(row[1] or 0))
+        except OperationalError:
+            return None
 
     def _sync_db_context_unlocked(self, session: Session | None = None) -> None:
         if not self._bind_current_db:
             return
-        from app.settings import paths
-
-        cur_db = paths().db_path
-        if self._db_path != cur_db:
+        cur_key, can_query = self._resolve_db_key_unlocked(session)
+        if self._db_key != cur_key:
             self._assets.clear()
             self._by_meme.clear()
-            self._db_path = cur_db
-            if session is not None or cur_db.is_file():
+            self._db_key = cur_key
+            self._observed_db_sig = (0, 0)
+            if can_query:
                 self._load_unlocked(session=session)
-        elif not self._assets and (session is not None or cur_db.is_file()):
-            # Lazy-populate if DB already has assets before explicit load_from_db() (e.g. in tests).
-            self._load_unlocked(session=session)
+            return
+
+        if can_query:
+            sig = self._peek_db_sig_unlocked(session=session)
+            if sig is not None:
+                if sig != self._observed_db_sig and sig[0] > len(self._assets):
+                    # Fallback reload when DB gained hashed assets without going through hash_index
+                    # (e.g. migration backfill or direct SQL/ORM inserts).
+                    self._load_unlocked(session=session)
+                else:
+                    self._observed_db_sig = sig
 
     def _load_unlocked(self, session: Session | None = None) -> int:
         from sqlalchemy.exc import OperationalError
 
         from app.models import MemeAsset
-        from app.settings import paths
 
         if self._bind_current_db:
-            cur_db = paths().db_path
-            self._db_path = cur_db
-            if session is None and not cur_db.is_file():
+            cur_key, can_query = self._resolve_db_key_unlocked(session)
+            self._db_key = cur_key
+            if not can_query:
                 self._assets.clear()
                 self._by_meme.clear()
+                self._observed_db_sig = (0, 0)
                 return 0
 
         try:
@@ -113,10 +161,12 @@ class HashIndex:
         except OperationalError:
             self._assets.clear()
             self._by_meme.clear()
+            self._observed_db_sig = (0, 0)
             return 0
 
         self._assets.clear()
         self._by_meme.clear()
+        max_aid = 0
         for asset_id, meme_id, phash, dhash, sort_order in rows:
             if not phash or not dhash:
                 continue
@@ -127,6 +177,8 @@ class HashIndex:
                 continue
             aid = int(asset_id)
             mid = int(meme_id)
+            if aid > max_aid:
+                max_aid = aid
             self._assets[aid] = IndexedAsset(
                 asset_id=aid,
                 meme_id=mid,
@@ -137,6 +189,7 @@ class HashIndex:
                 sort_order=int(sort_order or 0),
             )
             self._by_meme.setdefault(mid, set()).add(aid)
+        self._observed_db_sig = (len(self._assets), max_aid)
         return len(self._assets)
 
     def clear(self) -> None:
@@ -144,7 +197,8 @@ class HashIndex:
         with self._lock:
             self._assets.clear()
             self._by_meme.clear()
-            self._db_path = None
+            self._db_key = None
+            self._observed_db_sig = (0, 0)
 
     def size(self) -> int:
         """Return number of indexed assets currently in memory."""
@@ -207,14 +261,13 @@ class HashIndex:
         """Add or update an asset in the in-memory hash index."""
         with self._lock:
             if self._bind_current_db:
-                from app.settings import paths
-
-                cur_db = paths().db_path
-                if self._db_path != cur_db:
+                cur_key, can_query = self._resolve_db_key_unlocked()
+                if self._db_key != cur_key:
                     self._assets.clear()
                     self._by_meme.clear()
-                    self._db_path = cur_db
-                    if cur_db.is_file():
+                    self._db_key = cur_key
+                    self._observed_db_sig = (0, 0)
+                    if can_query:
                         self._load_unlocked()
             self._put_unlocked(asset_id, meme_id, phash, dhash, sort_order=sort_order)
 
@@ -223,13 +276,12 @@ class HashIndex:
         aid = int(asset_id)
         with self._lock:
             if self._bind_current_db:
-                from app.settings import paths
-
-                cur_db = paths().db_path
-                if self._db_path is not None and self._db_path != cur_db:
+                cur_key, _ = self._resolve_db_key_unlocked()
+                if self._db_key is not None and self._db_key != cur_key:
                     self._assets.clear()
                     self._by_meme.clear()
-                    self._db_path = cur_db
+                    self._db_key = cur_key
+                    self._observed_db_sig = (0, 0)
                     return
             prev = self._assets.pop(aid, None)
             if prev is not None:
@@ -244,13 +296,12 @@ class HashIndex:
         mid = int(meme_id)
         with self._lock:
             if self._bind_current_db:
-                from app.settings import paths
-
-                cur_db = paths().db_path
-                if self._db_path is not None and self._db_path != cur_db:
+                cur_key, _ = self._resolve_db_key_unlocked()
+                if self._db_key is not None and self._db_key != cur_key:
                     self._assets.clear()
                     self._by_meme.clear()
-                    self._db_path = cur_db
+                    self._db_key = cur_key
+                    self._observed_db_sig = (0, 0)
                     return
             aids = self._by_meme.pop(mid, None)
             if aids:
@@ -331,20 +382,46 @@ class HashIndex:
                 )
             _insert_similar_rows_ignore(session, candidate_rows)
 
+    def ensure_asset_loaded(self, asset_id: int, *, session: Session | None = None) -> bool:
+        """Ensure `asset_id` is loaded in memory (reloading from DB if absent). Returns True if present."""
+        aid = int(asset_id)
+        with self._lock:
+            self._sync_db_context_unlocked(session=session)
+            if aid in self._assets:
+                return True
+            self._load_unlocked(session=session)
+            return aid in self._assets
+
+    def ensure_meme_loaded(self, meme_id: int, *, session: Session | None = None) -> int:
+        """Ensure hashed assets of `meme_id` are loaded in memory. Returns count of assets for `meme_id`."""
+        mid = int(meme_id)
+        with self._lock:
+            self._sync_db_context_unlocked(session=session)
+            aids = self._by_meme.get(mid)
+            if aids:
+                return len(aids)
+            self._load_unlocked(session=session)
+            return len(self._by_meme.get(mid, ()))
+
     def search_by_hash(
         self,
         phash: str,
         dhash: str | None = None,
         *,
         max_distance: int = SIMILAR_MAX_DISTANCE,
+        max_dhash_distance: int | None = None,
         limit: int | None = SEARCH_DEFAULT_LIMIT,
         exclude_meme_id: int | None = None,
         exclude_meme_ids: Collection[int] | None = None,
         session: Session | None = None,
     ) -> list[HashMatch]:
-        """Query memes whose minimum asset pHash Hamming distance <= `max_distance` (section 15.5).
+        """Query memes by perceptual hash distance (section 15.5 + Round 2 joint pHash/dHash).
 
-        Returns up to `limit` (default 50) `HashMatch(meme_id, distance)` ordered by ascending distance.
+        - When `max_dhash_distance is None`: matches `p_dist <= max_distance`, effective distance = `p_dist`.
+        - When `max_dhash_distance` is given: matches `p_dist <= max_distance` OR
+          (`dhash` is provided and `d_dist <= max_dhash_distance`); effective distance =
+          `min(p_dist, d_dist)` when `d_dist <= max_dhash_distance`, else `p_dist`.
+        - Ordered by `(effective_dist, p_dist, d_dist, -meme_id)`.
         """
         q_phash = _parse_hex64(phash)
         q_dhash = _parse_hex64(dhash) if dhash else None
@@ -355,8 +432,8 @@ class HashIndex:
         if exclude_meme_ids:
             excluded.update(int(x) for x in exclude_meme_ids)
 
-        # meme_id -> (best_phash_dist, best_dhash_dist)
-        best_by_meme: dict[int, tuple[int, int]] = {}
+        # meme_id -> (effective_dist, p_dist, d_dist)
+        best_by_meme: dict[int, tuple[int, int, int]] = {}
 
         with self._lock:
             self._sync_db_context_unlocked(session=session)
@@ -365,16 +442,27 @@ class HashIndex:
                 if excluded and mid in excluded:
                     continue
                 p_dist = (q_phash ^ entry.phash_int).bit_count()
-                if p_dist > max_distance:
-                    continue
                 d_dist = (q_dhash ^ entry.dhash_int).bit_count() if q_dhash is not None else 0
+
+                if max_dhash_distance is None:
+                    if p_dist > max_distance:
+                        continue
+                    eff_dist = p_dist
+                else:
+                    p_ok = p_dist <= max_distance
+                    d_ok = q_dhash is not None and d_dist <= max_dhash_distance
+                    if not (p_ok or d_ok):
+                        continue
+                    eff_dist = min(p_dist, d_dist) if d_ok else p_dist
+
+                cand = (eff_dist, p_dist, d_dist)
                 prev = best_by_meme.get(mid)
-                if prev is None or (p_dist, d_dist) < prev:
-                    best_by_meme[mid] = (p_dist, d_dist)
+                if prev is None or cand < prev:
+                    best_by_meme[mid] = cand
 
         ranked = sorted(
             best_by_meme.items(),
-            key=lambda item: (item[1][0], item[1][1], -item[0]),
+            key=lambda item: (item[1][0], item[1][1], item[1][2], -item[0]),
         )
         if limit is not None and limit >= 0:
             ranked = ranked[:limit]
@@ -385,6 +473,7 @@ class HashIndex:
         meme_id: int,
         *,
         max_distance: int = SIMILAR_MAX_DISTANCE,
+        max_dhash_distance: int | None = None,
         limit: int | None = SEARCH_DEFAULT_LIMIT,
         session: Session | None = None,
     ) -> list[HashMatch]:
@@ -396,6 +485,9 @@ class HashIndex:
         with self._lock:
             self._sync_db_context_unlocked(session=session)
             aids = self._by_meme.get(mid)
+            if not aids:
+                self._load_unlocked(session=session)
+                aids = self._by_meme.get(mid)
             if aids:
                 entries = [self._assets[aid] for aid in aids if aid in self._assets]
                 if entries:
@@ -429,6 +521,7 @@ class HashIndex:
             cover_phash,
             cover_dhash,
             max_distance=max_distance,
+            max_dhash_distance=max_dhash_distance,
             limit=limit,
             exclude_meme_id=mid,
             session=session,
@@ -799,21 +892,33 @@ recompute_all = recompute_all_similar_pairs
 rebuild_similar_pairs = recompute_all_similar_pairs
 
 
+def ensure_asset_loaded(asset_id: int, *, session: Session | None = None) -> bool:
+    """Ensure `asset_id` is present in the global hash index, reloading from DB if needed."""
+    return hash_index.ensure_asset_loaded(asset_id, session=session)
+
+
+def ensure_meme_loaded(meme_id: int, *, session: Session | None = None) -> int:
+    """Ensure hashed assets of `meme_id` are loaded in the global hash index."""
+    return hash_index.ensure_meme_loaded(meme_id, session=session)
+
+
 def search_by_hash(
     phash: str,
     dhash: str | None = None,
     *,
     max_distance: int = SIMILAR_MAX_DISTANCE,
+    max_dhash_distance: int | None = None,
     limit: int | None = SEARCH_DEFAULT_LIMIT,
     exclude_meme_id: int | None = None,
     exclude_meme_ids: Collection[int] | None = None,
     session: Session | None = None,
 ) -> list[HashMatch]:
-    """Query up to `limit` (default 50) memes with min asset pHash distance <= `max_distance` (15.5)."""
+    """Query up to `limit` (default 50) memes matching `max_distance` / `max_dhash_distance`."""
     return hash_index.search_by_hash(
         phash,
         dhash,
         max_distance=max_distance,
+        max_dhash_distance=max_dhash_distance,
         limit=limit,
         exclude_meme_id=exclude_meme_id,
         exclude_meme_ids=exclude_meme_ids,
@@ -831,15 +936,17 @@ def search_by_image(
     data: bytes,
     *,
     max_distance: int = SIMILAR_MAX_DISTANCE,
+    max_dhash_distance: int | None = None,
     limit: int | None = SEARCH_DEFAULT_LIMIT,
     session: Session | None = None,
 ) -> list[HashMatch]:
-    """Compute pHash/dHash via 11.3 and search up to `limit` memes within `max_distance` (15.5)."""
+    """Compute pHash/dHash via 11.3 and search up to `limit` memes within `max_distance` / `max_dhash_distance`."""
     phash, dhash = image_proc.compute_hashes(data)
     return hash_index.search_by_hash(
         phash,
         dhash,
         max_distance=max_distance,
+        max_dhash_distance=max_dhash_distance,
         limit=limit,
         session=session,
     )
@@ -849,6 +956,7 @@ def find_similar_for_meme(
     meme_id: int,
     *,
     max_distance: int = SIMILAR_MAX_DISTANCE,
+    max_dhash_distance: int | None = None,
     limit: int | None = SEARCH_DEFAULT_LIMIT,
     session: Session | None = None,
 ) -> list[HashMatch]:
@@ -856,6 +964,7 @@ def find_similar_for_meme(
     return hash_index.find_similar_for_meme(
         meme_id,
         max_distance=max_distance,
+        max_dhash_distance=max_dhash_distance,
         limit=limit,
         session=session,
     )

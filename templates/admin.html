@@ -3,21 +3,31 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>管理后台 - Meme Search</title>
+  <title>管理后台 - 吊图一堆</title>
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/admin.css">
 </head>
 <body class="admin-body">
-  <!-- 登录视图 (21.1) -->
+  <!-- 登录视图 (21.1 + ROUND2 §1 / §2.5 / §5.3) -->
   <main id="loginView" class="login-view" hidden>
+    <div class="login-ambient" aria-hidden="true"></div>
     <div class="login-card">
       <div class="login-brand">
-        <span class="brand-mark" aria-hidden="true">⌘</span>
+        <span class="ms-brand-mark login-emblem" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="14" height="14" rx="3"></rect>
+            <path d="M7 18v1a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-1"></path>
+            <circle cx="8" cy="9.5" r="1" fill="currentColor" stroke="none"></circle>
+            <circle cx="12.5" cy="9.5" r="1" fill="currentColor" stroke="none"></circle>
+            <path d="M7.8 13.2c1.2 1.3 3.7 1.3 4.9 0"></path>
+          </svg>
+        </span>
         <div>
-          <h1 class="login-title">Meme Search 管理后台</h1>
-          <p class="login-subtitle">输入管理员密钥以继续（会话由安全 Cookie 保持）</p>
+          <h1 class="login-title">吊图一堆 · 管理后台</h1>
+          <p class="login-subtitle">输入管理员密钥进入控制台，会话由 HttpOnly Cookie 安全保持</p>
         </div>
       </div>
+
       <form id="loginForm" class="login-form" autocomplete="off">
         <label class="field-label" for="loginKeyInput">管理员密钥</label>
         <div class="login-input-row">
@@ -25,17 +35,18 @@
             type="password"
             id="loginKeyInput"
             name="key"
-            class="adm-input"
+            class="adm-input adm-input-lg"
             placeholder="请输入 ADMIN_SECRET_KEY 或 data/.admin_key"
             autocomplete="current-password"
             required
           >
-          <button type="submit" id="loginSubmitBtn" class="adm-btn adm-btn-primary">登录</button>
+          <button type="submit" id="loginSubmitBtn" class="adm-btn adm-btn-primary adm-btn-lg">登录</button>
         </div>
         <p id="loginError" class="login-error" role="alert" hidden></p>
       </form>
+
       <div class="login-footer">
-        <a href="/" class="adm-link">← 返回前台图库</a>
+        <a href="/" class="adm-btn adm-btn-secondary adm-btn-sm">← 返回前台查看图库与进度</a>
         <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="toggle-theme">切换主题</button>
       </div>
     </div>
@@ -45,125 +56,149 @@
   <div id="adminApp" class="admin-shell" hidden>
     <!-- 顶部导航与全局操作 -->
     <header class="admin-topbar">
-      <div class="topbar-left">
-        <a href="/admin" class="topbar-brand" data-action="go-default-tab">
-          <span class="brand-mark" aria-hidden="true">⌘</span>
-          <span class="brand-title">Meme Search 后台</span>
-        </a>
-        <nav class="admin-tabs" role="tablist" aria-label="后台功能分区">
-          <button type="button" role="tab" class="tab-btn is-active" data-tab="memes" aria-selected="true">
-            梗图管理
-          </button>
-          <button type="button" role="tab" class="tab-btn" data-tab="sources" aria-selected="false">
-            来源与导入
-            <span id="sourcesNoticeDot" class="tab-dot" hidden title="有待确认的迁移提示"></span>
-          </button>
-          <button type="button" role="tab" class="tab-btn" data-tab="tools" aria-selected="false">
-            整理工具
-          </button>
-          <button type="button" role="tab" class="tab-btn" data-tab="settings" aria-selected="false">
-            系统设置
-          </button>
-        </nav>
-      </div>
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <a href="/admin" class="topbar-brand" data-action="go-default-tab">
+            <span class="ms-brand-mark topbar-emblem" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="4" width="14" height="14" rx="3"></rect>
+                <path d="M7 18v1a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-1"></path>
+                <circle cx="8" cy="9.5" r="1" fill="currentColor" stroke="none"></circle>
+                <circle cx="12.5" cy="9.5" r="1" fill="currentColor" stroke="none"></circle>
+                <path d="M7.8 13.2c1.2 1.3 3.7 1.3 4.9 0"></path>
+              </svg>
+            </span>
+            <span class="brand-title">吊图一堆 <span class="brand-pill">后台</span></span>
+          </a>
+          <nav class="admin-tabs" role="tablist" aria-label="后台功能分区">
+            <button type="button" role="tab" class="tab-btn is-active" data-tab="memes" aria-selected="true">
+              梗图管理
+            </button>
+            <button type="button" role="tab" class="tab-btn" data-tab="sources" aria-selected="false">
+              来源与导入
+              <span id="sourcesNoticeDot" class="tab-dot" hidden title="有待确认的迁移提示"></span>
+            </button>
+            <button type="button" role="tab" class="tab-btn" data-tab="tools" aria-selected="false">
+              整理工具
+            </button>
+            <button type="button" role="tab" class="tab-btn" data-tab="settings" aria-selected="false">
+              系统设置
+            </button>
+          </nav>
+        </div>
 
-      <div class="topbar-actions">
-        <button type="button" id="btnTriggerFetch" class="adm-btn adm-btn-primary adm-btn-sm" data-action="trigger-fetch">
-          立即抓取
-        </button>
-        <button type="button" id="btnResetFailed" class="adm-btn adm-btn-secondary adm-btn-sm" data-action="reset-failed">
-          重置失败项
-        </button>
-        <button type="button" id="btnToggleLogs" class="adm-btn adm-btn-secondary adm-btn-sm" data-action="toggle-logs" aria-expanded="false">
-          运行日志 <span id="logCountBadge" class="adm-badge adm-badge-muted">0</span>
-        </button>
-        <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="toggle-theme" title="切换深浅色主题">
-          主题
-        </button>
-        <a href="/" class="adm-btn adm-btn-ghost adm-btn-sm" target="_blank" rel="noopener">前台</a>
-        <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="logout">退出</button>
-        <button type="button" class="adm-btn adm-btn-danger-outline adm-btn-sm" data-action="logout-all" title="使所有浏览器会话立即失效">
-          登出所有设备
-        </button>
+        <div class="topbar-actions">
+          <button type="button" id="btnTriggerFetch" class="adm-btn adm-btn-primary adm-btn-sm" data-action="trigger-fetch">
+            立即抓取
+          </button>
+          <button type="button" id="btnResetFailed" class="adm-btn adm-btn-secondary adm-btn-sm" data-action="reset-failed">
+            重置失败项
+          </button>
+          <button type="button" id="btnToggleLogs" class="adm-btn adm-btn-secondary adm-btn-sm" data-action="toggle-logs" aria-expanded="false">
+            运行日志 <span id="logCountBadge" class="adm-badge adm-badge-muted">0</span>
+          </button>
+          <span class="topbar-divider" aria-hidden="true"></span>
+          <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="toggle-theme" title="切换深浅色主题">
+            主题
+          </button>
+          <a href="/" class="adm-btn adm-btn-ghost adm-btn-sm" target="_blank" rel="noopener">前台</a>
+          <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="logout">退出</button>
+          <button type="button" class="adm-btn adm-btn-danger-outline adm-btn-sm" data-action="logout-all" title="使所有浏览器会话立即失效">
+            登出所有设备
+          </button>
+        </div>
       </div>
     </header>
 
     <!-- 告警横幅区 (21.2) -->
     <div id="alertStack" class="alert-stack" aria-live="polite"></div>
 
-    <!-- 全局进度状态条 (21.2 + CONVENTIONS §2 ETA) -->
-    <section id="statusBar" class="status-strip" aria-label="后台任务实时状态">
-      <!-- 抓取轨道 -->
-      <div class="status-track" id="trackFetch">
-        <div class="track-header">
-          <span class="track-title">
-            <span id="fetchDot" class="status-dot"></span>
-            Discord 抓取
-          </span>
-          <span id="fetchBadge" class="adm-badge adm-badge-muted">空闲</span>
+    <!-- 全局进度状态条 (21.2 + CONVENTIONS §2 ETA + ROUND2 §5.3) -->
+    <section id="statusBar" class="status-strip-wrap" aria-label="后台任务实时状态">
+      <div class="status-strip">
+        <!-- 抓取轨道 -->
+        <div class="status-track" id="trackFetch">
+          <div class="track-header">
+            <span class="track-title">
+              <span id="fetchDot" class="ms-status-dot status-dot"></span>
+              Discord 抓取
+            </span>
+            <span id="fetchBadge" class="adm-badge adm-badge-muted">空闲</span>
+          </div>
+          <div id="fetchKpiRow" class="track-kpi-row" hidden></div>
+          <div id="fetchProgressWrap" class="ms-progress-track" hidden>
+            <div id="fetchProgressBar" class="ms-progress-fill"></div>
+          </div>
+          <div id="fetchSummaryText" class="track-detail">正在读取状态…</div>
         </div>
-        <div id="fetchProgressWrap" class="progress-bar-wrap" hidden>
-          <div id="fetchProgressBar" class="progress-bar-fill"></div>
-        </div>
-        <div id="fetchSummaryText" class="track-detail">正在读取状态…</div>
-      </div>
 
-      <!-- AI 分析轨道 -->
-      <div class="status-track" id="trackAi">
-        <div class="track-header">
-          <span class="track-title">
-            <span id="aiDot" class="status-dot"></span>
-            AI 分析队列
-          </span>
-          <span id="aiBadge" class="adm-badge adm-badge-muted">空闲</span>
+        <!-- AI 分析轨道 -->
+        <div class="status-track" id="trackAi">
+          <div class="track-header">
+            <span class="track-title">
+              <span id="aiDot" class="ms-status-dot status-dot"></span>
+              AI 分析队列
+            </span>
+            <div class="track-header-right">
+              <span id="aiEtaPill" class="eta-pill" hidden></span>
+              <span id="aiBadge" class="adm-badge adm-badge-muted">空闲</span>
+            </div>
+          </div>
+          <div id="aiKpiRow" class="track-kpi-row" hidden></div>
+          <div id="aiProgressWrap" class="ms-progress-track" hidden>
+            <div id="aiProgressBar" class="ms-progress-fill"></div>
+          </div>
+          <div id="aiSummaryText" class="track-detail">正在读取状态…</div>
+          <div id="aiCurrentList" class="track-current-items" hidden></div>
         </div>
-        <div id="aiProgressWrap" class="progress-bar-wrap" hidden>
-          <div id="aiProgressBar" class="progress-bar-fill"></div>
-        </div>
-        <div id="aiSummaryText" class="track-detail">正在读取状态…</div>
-        <div id="aiCurrentList" class="track-current-items" hidden></div>
-      </div>
 
-      <!-- 维护任务轨道 -->
-      <div class="status-track status-track-maint" id="trackMaint" hidden>
-        <div class="track-header">
-          <span class="track-title">
-            <span id="maintDot" class="status-dot is-running"></span>
-            <span id="maintName">维护任务</span>
-          </span>
-          <span id="maintBadge" class="adm-badge adm-badge-accent">运行中</span>
+        <!-- 维护任务轨道 -->
+        <div class="status-track status-track-maint" id="trackMaint" hidden>
+          <div class="track-header">
+            <span class="track-title">
+              <span id="maintDot" class="ms-status-dot is-live status-dot"></span>
+              <span id="maintName">维护任务</span>
+            </span>
+            <div class="track-header-right">
+              <span id="maintEtaPill" class="eta-pill" hidden></span>
+              <span id="maintBadge" class="adm-badge adm-badge-accent">运行中</span>
+            </div>
+          </div>
+          <div id="maintKpiRow" class="track-kpi-row" hidden></div>
+          <div class="ms-progress-track">
+            <div id="maintProgressBar" class="ms-progress-fill"></div>
+          </div>
+          <div id="maintSummaryText" class="track-detail"></div>
         </div>
-        <div class="progress-bar-wrap">
-          <div id="maintProgressBar" class="progress-bar-fill"></div>
-        </div>
-        <div id="maintSummaryText" class="track-detail"></div>
       </div>
     </section>
 
     <!-- 日志抽屉 (21.2: 只追加新行 ≤500 DOM，离开底部或选中文字暂停自动滚动) -->
-    <section id="logDrawer" class="log-drawer" hidden aria-label="运行日志抽屉">
-      <div class="log-drawer-header">
-        <div class="log-drawer-title">
-          <span>实时运行日志</span>
-          <span id="logMetaText" class="text-muted text-xs">增量轮询 · 最多保留最新 500 行</span>
+    <div class="log-drawer-wrap">
+      <section id="logDrawer" class="log-drawer" hidden aria-label="运行日志抽屉">
+        <div class="log-drawer-header">
+          <div class="log-drawer-title">
+            <span>实时运行日志</span>
+            <span id="logMetaText" class="text-muted text-xs">增量轮询 · 最多保留最新 500 行</span>
+          </div>
+          <div class="log-drawer-controls">
+            <select id="logLevelFilter" class="adm-select adm-select-sm" aria-label="日志级别筛选">
+              <option value="">全部级别</option>
+              <option value="INFO">INFO+</option>
+              <option value="WARNING">WARNING+</option>
+              <option value="ERROR">仅 ERROR</option>
+            </select>
+            <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="close-logs">收起</button>
+          </div>
         </div>
-        <div class="log-drawer-controls">
-          <select id="logLevelFilter" class="adm-select adm-select-sm" aria-label="日志级别筛选">
-            <option value="">全部级别</option>
-            <option value="INFO">INFO+</option>
-            <option value="WARNING">WARNING+</option>
-            <option value="ERROR">仅 ERROR</option>
-          </select>
-          <button type="button" class="adm-btn adm-btn-ghost adm-btn-sm" data-action="close-logs">收起</button>
+        <div class="log-viewport-wrap">
+          <div id="logList" class="log-viewport" role="log" aria-live="off"></div>
+          <button type="button" id="logJumpLatestBtn" class="log-jump-btn" data-action="log-jump-latest" hidden>
+            ↓ 回到最新
+          </button>
         </div>
-      </div>
-      <div class="log-viewport-wrap">
-        <div id="logList" class="log-viewport" role="log" aria-live="off"></div>
-        <button type="button" id="logJumpLatestBtn" class="log-jump-btn" data-action="log-jump-latest" hidden>
-          ↓ 回到最新
-        </button>
-      </div>
-    </section>
+      </section>
+    </div>
 
     <!-- 四个主 Tab 容器 -->
     <main class="admin-main">

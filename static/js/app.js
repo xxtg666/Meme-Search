@@ -1,12 +1,11 @@
 /**
- * Public Meme Search frontend (`templates/index.html` + `static/js/app.js`).
- * Implements Spec 19.1–19.11:
- * - Masonry layout with thumbnail aspect-ratio placeholders + IntersectionObserver infinite scroll (fixes B-34/35/36)
- * - Card & Compact views, badges (multi-image, GIF hover/tap preview, long image), Spoiler/NSFW blur gates
- * - Search syntax help, `#` tag autocomplete, substring highlighting, URL state sync + history popstate
- * - Random sort with deterministic seed + "换一批" (fixes B-33)
- * - Reverse image search (128px JPEG resize) & Find Similar
- * - LocalStorage favorites (`ids` filter), popular tags drawer, keyboard shortcuts (`/` & `Ctrl+K`), empty/init states
+ * 吊图一堆 — Public Search & Gallery Frontend (`templates/index.html` + `static/js/app.js`).
+ * Round 3 Polish:
+ * - Natural aspect-ratio shortest-column masonry for BOTH card view (1-4 cols) and compact view (2-5 cols)
+ * - Streamlined home card: top header (title + time) -> clean media -> single footer row (<=5 tags + '+N' + '···' menu)
+ * - No OCR/description on home cards (full metadata shown inside Lightbox)
+ * - Zero source channel names/dropdowns, zero original links, zero /admin links on public pages
+ * - Public login-free real-time progress modal via `GET /api/status`
  */
 
 import { apiGet, apiUpload } from './shared/api.js';
@@ -23,8 +22,9 @@ import {
   getResolvedTheme,
   toggleTheme,
   debounce,
+  createSvgIcon,
 } from './shared/dom.js';
-import { formatLocalTime, formatRelativeTime } from './shared/format.js';
+import { formatLocalTime, formatRelativeTime, formatDuration } from './shared/format.js';
 import {
   copyAssetImage,
   copyText,
@@ -35,9 +35,12 @@ import {
 import { openLightbox } from './shared/lightbox.js';
 
 const PAGE_SIZE = 30;
+const MAX_VISIBLE_TAGS = 5;
 const FAV_STORAGE_KEY = 'ms_favorites';
 const VIEW_STORAGE_KEY = 'ms_view_mode';
 const SENSITIVE_PREF_KEY = 'ms_show_sensitive';
+const STATUS_POLL_IDLE_MS = 10_000;
+const STATUS_POLL_MODAL_MS = 2_000;
 
 function randomSeed() {
   return Math.random().toString(36).slice(2, 10);
@@ -86,7 +89,6 @@ const state = {
   sort: 'time', // 'relevance' | 'time' | 'random'
   seed: randomSeed(),
   type: 'all', // 'all' | 'single' | 'multi' | 'animated'
-  sourceId: '',
   from: '',
   to: '',
   hideSensitive: false,
@@ -98,6 +100,7 @@ const state = {
   specialMode: null,
   specialTitle: '',
   specialThumbUrl: '',
+  specialThumbIsBlob: false,
 
   // Data & pagination
   page: 1,
@@ -116,7 +119,7 @@ const state = {
   /** @type {Set<number>} */
   revealedIds: new Set(),
 
-  // Masonry state
+  // Masonry state (shared by both card and compact views)
   colCount: 0,
   /** @type {HTMLElement[]} */
   colEls: [],
@@ -131,14 +134,20 @@ const state = {
   popularTagsLoaded: false,
   /** @type {Array<{ tag: string, count: number }>} */
   popularTagsCache: [],
+
+  // Public real-time status polling
+  statusModalOpen: false,
+  /** @type {Record<string, any> | null} */
+  lastStatusData: null,
+  /** @type {number | null} */
+  statusTimer: null,
+  statusFetching: false,
 };
 
 // DOM References
 const dom = {
   brandReset: qs('#brandReset'),
   totalCountBadge: qs('#totalCountBadge'),
-  mobileMenuBtn: qs('#mobileMenuBtn'),
-  headerToolbar: qs('#headerToolbar'),
   searchArea: qs('#searchArea'),
   searchForm: qs('#searchForm'),
   searchInput: /** @type {HTMLInputElement} */ (qs('#searchInput')),
@@ -149,16 +158,21 @@ const dom = {
   syntaxPopover: qs('#syntaxPopover'),
   tagSuggestBox: qs('#tagSuggestBox'),
 
+  openStatusBtn: qs('#openStatusBtn'),
+  statusDot: qs('#statusDot'),
+  statusBtnText: qs('#statusBtnText'),
+  themeToggleBtn: qs('#themeToggleBtn'),
+
   sortGroup: qs('#sortGroup'),
   sortRelevanceBtn: /** @type {HTMLButtonElement} */ (qs('#sortRelevanceBtn')),
   rerollRandomBtn: qs('#rerollRandomBtn'),
+  quickTypeGroup: qs('#quickTypeGroup'),
 
   filterAnchor: qs('#filterAnchor'),
   toggleFilterBtn: qs('#toggleFilterBtn'),
   filterCountBadge: qs('#filterCountBadge'),
   filterPopover: qs('#filterPopover'),
   filterType: /** @type {HTMLSelectElement} */ (qs('#filterType')),
-  filterSource: /** @type {HTMLSelectElement} */ (qs('#filterSource')),
   filterFrom: /** @type {HTMLInputElement} */ (qs('#filterFrom')),
   filterTo: /** @type {HTMLInputElement} */ (qs('#filterTo')),
   filterHideSensitive: /** @type {HTMLInputElement} */ (qs('#filterHideSensitive')),
@@ -174,13 +188,20 @@ const dom = {
 
   toggleFavModeBtn: qs('#toggleFavModeBtn'),
   favCountBadge: qs('#favCountBadge'),
-  themeToggleBtn: qs('#themeToggleBtn'),
 
   modeBanner: qs('#modeBanner'),
   feedContainer: qs('#feedContainer'),
   emptyContainer: qs('#emptyContainer'),
   loadingIndicator: qs('#loadingIndicator'),
   scrollSentinel: qs('#scrollSentinel'),
+
+  statusModal: qs('#statusModal'),
+  statusModalDot: qs('#statusModalDot'),
+  statusModalChip: qs('#statusModalChip'),
+  statusSummaryGrid: qs('#statusSummaryGrid'),
+  statusTrackList: qs('#statusTrackList'),
+  refreshStatusBtn: qs('#refreshStatusBtn'),
+  closeStatusBtn: qs('#closeStatusBtn'),
 
   imgSearchModal: qs('#imgSearchModal'),
   imgSearchDropzone: qs('#imgSearchDropzone'),
@@ -189,6 +210,16 @@ const dom = {
   backToTopBtn: qs('#backToTopBtn'),
 };
 
+/* ---------------- Special Mode Thumbnail Helper ---------------- */
+
+function setSpecialThumb(url, isBlob) {
+  if (state.specialThumbUrl && state.specialThumbIsBlob) {
+    URL.revokeObjectURL(state.specialThumbUrl);
+  }
+  state.specialThumbUrl = url || '';
+  state.specialThumbIsBlob = Boolean(url && isBlob);
+}
+
 /* ---------------- URL State Sync ---------------- */
 
 function readStateFromUrl() {
@@ -196,7 +227,6 @@ function readStateFromUrl() {
   const q = (params.get('q') || '').trim();
   const rawSort = params.get('sort') || '';
   const type = params.get('type') || 'all';
-  const sourceId = params.get('source_id') || '';
   const from = params.get('from') || '';
   const to = params.get('to') || '';
   const hideSensitive = params.get('hide_sensitive') === '1' || params.get('hide_sensitive') === 'true';
@@ -211,12 +241,12 @@ function readStateFromUrl() {
   }
   state.seed = seed;
   state.type = ['all', 'single', 'multi', 'animated'].includes(type) ? type : 'all';
-  state.sourceId = sourceId;
   state.from = from;
   state.to = to;
   state.hideSensitive = hideSensitive;
   state.favOnly = favOnly;
   state.specialMode = null;
+  setSpecialThumb('', false);
 }
 
 function writeStateToUrl(replace = false) {
@@ -227,7 +257,6 @@ function writeStateToUrl(replace = false) {
   if (state.sort !== defaultSort) params.set('sort', state.sort);
   if (state.sort === 'random') params.set('seed', state.seed);
   if (state.type && state.type !== 'all') params.set('type', state.type);
-  if (state.sourceId) params.set('source_id', state.sourceId);
   if (state.from) params.set('from', state.from);
   if (state.to) params.set('to', state.to);
   if (state.hideSensitive) params.set('hide_sensitive', '1');
@@ -248,7 +277,10 @@ function writeStateToUrl(replace = false) {
 
 function syncThemeUi() {
   if (!dom.themeToggleBtn) return;
-  dom.themeToggleBtn.textContent = getResolvedTheme() === 'dark' ? '浅色主题' : '深色主题';
+  const isDark = getResolvedTheme() === 'dark';
+  clear(dom.themeToggleBtn);
+  dom.themeToggleBtn.appendChild(createSvgIcon(isDark ? 'sun' : 'moon', 16));
+  dom.themeToggleBtn.title = isDark ? '切换为浅色主题' : '切换为深色主题';
 }
 
 function syncFavBadge() {
@@ -259,8 +291,11 @@ function syncFavBadge() {
   }
   if (dom.toggleFavModeBtn) {
     dom.toggleFavModeBtn.classList.toggle('is-active', state.favOnly);
-    const labelSpan = dom.toggleFavModeBtn.querySelector('span');
-    if (labelSpan) labelSpan.textContent = state.favOnly ? '★ 收藏夹' : '☆ 收藏';
+    const labelSpan = qs('#favBtnLabel', dom.toggleFavModeBtn);
+    if (labelSpan) {
+      clear(labelSpan);
+      labelSpan.append(createSvgIcon(state.favOnly ? 'star-filled' : 'star', 14), '收藏夹');
+    }
   }
 }
 
@@ -268,29 +303,33 @@ function syncControlsFromState() {
   dom.searchInput.value = state.q;
   dom.clearSearchBtn.hidden = !state.q;
 
-  // Sort buttons
+  // Sort buttons (relevance only shown when searching)
+  dom.sortRelevanceBtn.hidden = !state.q;
   dom.sortRelevanceBtn.disabled = !state.q;
   qsa('[data-sort]', dom.sortGroup).forEach((btn) => {
     btn.classList.toggle('is-active', btn.getAttribute('data-sort') === state.sort);
   });
   dom.rerollRandomBtn.hidden = state.sort !== 'random' || Boolean(state.specialMode);
 
+  // Quick type pills sync
+  qsa('[data-quick-type]', dom.quickTypeGroup).forEach((btn) => {
+    btn.classList.toggle('is-active', btn.getAttribute('data-quick-type') === state.type);
+  });
+
   // View buttons
   qsa('[data-view]', dom.viewGroup).forEach((btn) => {
     btn.classList.toggle('is-active', btn.getAttribute('data-view') === state.view);
   });
 
-  // Filters
+  // Advanced filters popover (no source channel dropdown per Round 3 §3)
   dom.filterType.value = state.type;
-  dom.filterSource.value = state.sourceId;
   dom.filterFrom.value = state.from;
   dom.filterTo.value = state.to;
   dom.filterHideSensitive.checked = state.hideSensitive;
   dom.prefShowSensitive.checked = state.showSensitiveDirect;
 
   let activeFilterCount = 0;
-  if (state.type !== 'all') activeFilterCount += 1;
-  if (state.sourceId) activeFilterCount += 1;
+  if (state.type === 'single') activeFilterCount += 1;
   if (state.from) activeFilterCount += 1;
   if (state.to) activeFilterCount += 1;
   if (state.hideSensitive) activeFilterCount += 1;
@@ -327,13 +366,14 @@ function renderModeBanner() {
   if (state.favOnly) {
     dom.modeBanner.append(
       el('div', { class: 'mode-banner__info' }, [
-        el('span', { text: `★ 当前正在浏览本地收藏夹（共收藏 ${state.favorites.size} 张）` }),
+        createSvgIcon('star-filled', 16),
+        el('span', { text: `当前正在浏览本地收藏夹（共收藏 ${state.favorites.size} 张）` }),
       ]),
       el('button', {
         type: 'button',
         class: 'ms-btn',
         dataset: { bannerAction: 'exit-fav' },
-        text: '显示全部梗图',
+        text: '显示全部吊图',
       })
     );
     dom.modeBanner.hidden = false;
@@ -343,34 +383,326 @@ function renderModeBanner() {
   dom.modeBanner.hidden = true;
 }
 
-/* ---------------- Masonry & Grid Rendering ---------------- */
+/* ---------------- Public Real-Time Progress Modal ---------------- */
+
+function getStatusActivity(data) {
+  if (!data || typeof data !== 'object') {
+    return { active: false, paused: false, label: '进度' };
+  }
+  const fetchObj = data.fetch || {};
+  const aiObj = data.ai || {};
+  const maintObj = data.maintenance || {};
+
+  if (fetchObj.running) {
+    const label =
+      fetchObj.source_total > 0
+        ? `抓取中 ${fetchObj.source_index || 0}/${fetchObj.source_total}`
+        : '抓取中';
+    return { active: true, paused: false, label };
+  }
+
+  const aiActive =
+    Boolean(aiObj.configured) &&
+    !aiObj.paused &&
+    ((Number(aiObj.active_count) || 0) > 0 || (Number(aiObj.queue_pending) || 0) > 0);
+  if (aiActive) {
+    const eta = aiObj.eta_s != null ? formatDuration(aiObj.eta_s) : '';
+    const label = eta ? `分析中 · 剩 ${eta}` : '分析中';
+    return { active: true, paused: false, label };
+  }
+
+  if (maintObj.running) {
+    const eta = maintObj.eta_s != null ? formatDuration(maintObj.eta_s) : '';
+    const label = eta ? `维护中 · 剩 ${eta}` : '维护中';
+    return { active: true, paused: false, label };
+  }
+
+  if (aiObj.paused) {
+    return { active: false, paused: true, label: 'AI 已暂停' };
+  }
+
+  return { active: false, paused: false, label: '进度' };
+}
+
+function renderStatusTopbar(data) {
+  const act = getStatusActivity(data);
+  dom.statusBtnText.textContent = act.label;
+  dom.openStatusBtn.classList.toggle('is-live', act.active);
+  dom.openStatusBtn.classList.toggle('is-paused', !act.active && act.paused);
+  dom.statusDot.classList.toggle('is-live', act.active);
+  dom.statusDot.classList.toggle('is-paused', !act.active && act.paused);
+
+  const summary = data && data.summary;
+  if (summary && typeof summary.success === 'number') {
+    state.totalMemes = summary.success;
+    state.statsInitializing = summary.success === 0;
+    dom.totalCountBadge.textContent = String(summary.success);
+    dom.totalCountBadge.hidden = false;
+  }
+}
+
+function buildProgressBar(done, total) {
+  const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done / total) * 100))) : 0;
+  return el('div', { class: 'ms-progress-track' }, [
+    el('div', { class: 'ms-progress-fill', style: { width: `${pct}%` } }),
+  ]);
+}
+
+function renderStatusModalContent(data) {
+  if (!data || typeof data !== 'object') {
+    clear(dom.statusSummaryGrid);
+    clear(dom.statusTrackList);
+    dom.statusTrackList.appendChild(
+      el('div', { class: 'status-track' }, [
+        el('div', { class: 'status-track__meta', text: '正在获取实时状态…' }),
+      ])
+    );
+    return;
+  }
+
+  const act = getStatusActivity(data);
+  dom.statusModalDot.classList.toggle('is-live', act.active);
+  dom.statusModalDot.classList.toggle('is-paused', !act.active && act.paused);
+  dom.statusModalChip.classList.toggle('is-live', act.active);
+  dom.statusModalChip.classList.toggle('is-paused', !act.active && act.paused);
+  dom.statusModalChip.textContent = act.active ? '运行中' : act.paused ? '已暂停' : '空闲';
+
+  // Summary cards: 已收录 / 待分析 / 失败
+  const summary = data.summary || { success: 0, pending: 0, failed: 0 };
+  clear(dom.statusSummaryGrid);
+  dom.statusSummaryGrid.append(
+    el('div', { class: 'status-stat-card' }, [
+      el('span', { class: 'status-stat-card__label', text: '已收录' }),
+      el('span', {
+        class: 'status-stat-card__value status-stat-card__value--success',
+        text: String(summary.success ?? 0),
+      }),
+    ]),
+    el('div', { class: 'status-stat-card' }, [
+      el('span', { class: 'status-stat-card__label', text: '待分析' }),
+      el('span', {
+        class: 'status-stat-card__value status-stat-card__value--pending',
+        text: String(summary.pending ?? 0),
+      }),
+    ]),
+    el('div', { class: 'status-stat-card' }, [
+      el('span', { class: 'status-stat-card__label', text: '失败' }),
+      el('span', {
+        class:
+          (summary.failed || 0) > 0
+            ? 'status-stat-card__value status-stat-card__value--failed'
+            : 'status-stat-card__value',
+        text: String(summary.failed ?? 0),
+      }),
+    ])
+  );
+
+  // Track cards
+  clear(dom.statusTrackList);
+
+  // 1. Fetch Track (no source_name displayed per Round 3 §3)
+  const fetchObj = data.fetch || {};
+  const lastFetch = data.last_fetch || null;
+  const fetchChildren = [
+    el('div', { class: 'status-track__head' }, [
+      el('span', { text: '图源同步' }),
+      el('span', {
+        class: fetchObj.running ? 'status-state-chip is-live' : 'status-state-chip',
+        text: fetchObj.running ? '抓取中' : fetchObj.configured === false ? '未配置' : '空闲',
+      }),
+    ]),
+  ];
+
+  if (fetchObj.running) {
+    if (fetchObj.batch_total > 0) {
+      fetchChildren.push(buildProgressBar(fetchObj.batch_done || 0, fetchObj.batch_total));
+    }
+    const parts = [];
+    if (fetchObj.source_total > 0) {
+      parts.push(`进度 ${fetchObj.source_index || 0}/${fetchObj.source_total}`);
+    }
+    if (fetchObj.batch_total > 0) {
+      parts.push(`批次 ${fetchObj.batch_done || 0}/${fetchObj.batch_total}`);
+    }
+    parts.push(`已扫描 ${fetchObj.messages_scanned || 0} 条`);
+    parts.push(`新增 ${fetchObj.created || 0} · 跳过 ${fetchObj.skipped || 0}`);
+    fetchChildren.push(el('div', { class: 'status-track__meta', text: parts.join(' · ') }));
+  } else if (fetchObj.configured === false) {
+    fetchChildren.push(
+      el('div', { class: 'status-track__meta', text: '自动同步尚未配置。' })
+    );
+  } else if (lastFetch && lastFetch.finished_at) {
+    const dur = lastFetch.duration_s != null ? `${Number(lastFetch.duration_s).toFixed(1)} 秒` : '';
+    fetchChildren.push(
+      el('div', {
+        class: 'status-track__meta',
+        text: `上次完成：${formatRelativeTime(lastFetch.finished_at)}（${formatLocalTime(lastFetch.finished_at)}）${dur ? ` · 耗时 ${dur}` : ''} · 扫描 ${lastFetch.messages_scanned || 0} · 新增 ${lastFetch.created || 0} · 跳过 ${lastFetch.skipped || 0}`,
+      })
+    );
+  } else {
+    fetchChildren.push(el('div', { class: 'status-track__meta', text: '当前空闲，暂无同步记录。' }));
+  }
+  dom.statusTrackList.appendChild(el('div', { class: 'status-track' }, fetchChildren));
+
+  // 2. AI Analysis Queue Track
+  const aiObj = data.ai || {};
+  const lastAi = data.last_ai || null;
+  const aiRunning =
+    Boolean(aiObj.configured) &&
+    !aiObj.paused &&
+    ((Number(aiObj.active_count) || 0) > 0 || (Number(aiObj.queue_pending) || 0) > 0);
+
+  const aiBadgeText = aiObj.paused
+    ? '已暂停'
+    : aiObj.configured === false
+      ? '未配置'
+      : aiRunning
+        ? '分析中'
+        : '空闲';
+  const aiBadgeClass = aiRunning
+    ? 'status-state-chip is-live'
+    : aiObj.paused
+      ? 'status-state-chip is-paused'
+      : 'status-state-chip';
+
+  const aiChildren = [
+    el('div', { class: 'status-track__head' }, [
+      el('span', { text: 'AI 分析队列' }),
+      el('span', { class: aiBadgeClass, text: aiBadgeText }),
+    ]),
+  ];
+
+  if (aiObj.configured === false) {
+    aiChildren.push(
+      el('div', { class: 'status-track__meta', text: 'AI 分析服务尚未配置，新入库图片暂保持待分析状态。' })
+    );
+  } else if (aiObj.paused) {
+    aiChildren.push(
+      el('div', {
+        class: 'status-track__meta',
+        text: `AI 分析已暂停（待处理 ${aiObj.queue_pending || 0} 张），请稍后再试。`,
+      })
+    );
+  } else if (aiRunning) {
+    const rTotal = Number(aiObj.round_total) || 0;
+    const rDone = Number(aiObj.round_done) || 0;
+    aiChildren.push(buildProgressBar(rDone, rTotal));
+
+    const metaNodes = [
+      el('span', { text: `本轮 ${rDone}/${rTotal}` }),
+      el('span', { text: `待处理 ${aiObj.queue_pending || 0}` }),
+      el('span', { text: `进行中 ${aiObj.active_count || 0}` }),
+      el('span', { text: `成功 ${aiObj.success || 0} · 失败 ${aiObj.failed || 0}` }),
+    ];
+    if (aiObj.rate_per_min != null) {
+      metaNodes.push(el('span', { class: 'status-eta-pill', text: `约 ${Number(aiObj.rate_per_min).toFixed(1)} 张/分钟` }));
+    }
+    const etaText = aiObj.eta_s != null ? `预计剩余 ${formatDuration(aiObj.eta_s)}` : '预计剩余 估算中…';
+    metaNodes.push(el('span', { class: 'status-eta-pill', text: etaText }));
+    aiChildren.push(el('div', { class: 'status-track__meta' }, metaNodes));
+  } else if (lastAi && lastAi.finished_at) {
+    aiChildren.push(
+      el('div', {
+        class: 'status-track__meta',
+        text: `上次完成：${formatRelativeTime(lastAi.finished_at)}（${formatLocalTime(lastAi.finished_at)}） · 成功 ${lastAi.success || 0} · 失败 ${lastAi.failed || 0}`,
+      })
+    );
+  } else {
+    aiChildren.push(el('div', { class: 'status-track__meta', text: '队列空闲，所有图片已处理完毕。' }));
+  }
+  dom.statusTrackList.appendChild(el('div', { class: 'status-track' }, aiChildren));
+
+  // 3. Maintenance Track (shown when running)
+  const maintObj = data.maintenance || {};
+  if (maintObj.running) {
+    const mDone = Number(maintObj.done) || 0;
+    const mTotal = Number(maintObj.total) || 0;
+    const mEtaText = maintObj.eta_s != null ? `预计剩余 ${formatDuration(maintObj.eta_s)}` : '预计剩余 估算中…';
+    dom.statusTrackList.appendChild(
+      el('div', { class: 'status-track' }, [
+        el('div', { class: 'status-track__head' }, [
+          el('span', { text: `维护任务：${maintObj.name || '执行中'}` }),
+          el('span', { class: 'status-state-chip is-live', text: '运行中' }),
+        ]),
+        buildProgressBar(mDone, mTotal),
+        el('div', { class: 'status-track__meta' }, [
+          el('span', { text: `进度 ${mDone}/${mTotal}` }),
+          el('span', { class: 'status-eta-pill', text: mEtaText }),
+        ]),
+      ])
+    );
+  }
+}
+
+async function fetchPublicStatus() {
+  if (state.statusFetching) return;
+  state.statusFetching = true;
+  try {
+    const data = await apiGet('/api/status');
+    state.lastStatusData = data;
+    renderStatusTopbar(data);
+    if (state.statusModalOpen) {
+      renderStatusModalContent(data);
+    }
+  } catch {
+    // non-fatal; keep existing status UI
+  } finally {
+    state.statusFetching = false;
+  }
+}
+
+function scheduleStatusPoll() {
+  if (state.statusTimer !== null) {
+    window.clearTimeout(state.statusTimer);
+    state.statusTimer = null;
+  }
+  if (document.hidden) return;
+  const interval = state.statusModalOpen ? STATUS_POLL_MODAL_MS : STATUS_POLL_IDLE_MS;
+  state.statusTimer = window.setTimeout(async () => {
+    await fetchPublicStatus();
+    scheduleStatusPoll();
+  }, interval);
+}
+
+function openStatusModal() {
+  state.statusModalOpen = true;
+  dom.statusModal.hidden = false;
+  renderStatusModalContent(state.lastStatusData);
+  fetchPublicStatus().then(scheduleStatusPoll);
+}
+
+function closeStatusModal() {
+  if (!state.statusModalOpen) return;
+  state.statusModalOpen = false;
+  dom.statusModal.hidden = true;
+  scheduleStatusPoll();
+}
+
+/* ---------------- Natural Aspect-Ratio Masonry (Both Card & Compact Views) ---------------- */
 
 function computeMasonryCols() {
-  const w = dom.feedContainer.clientWidth || window.innerWidth;
-  if (w >= 1460) return 5;
-  if (w >= 1140) return 4;
-  if (w >= 800) return 3;
-  if (w >= 430) return 2;
+  const vw = window.innerWidth;
+  if (state.view === 'compact') {
+    if (vw >= 1400) return 5;
+    if (vw >= 1080) return 4;
+    if (vw >= 680) return 3;
+    return 2;
+  }
+  if (vw >= 1440) return 4;
+  if (vw >= 960) return 3;
+  if (vw >= 580) return 2;
   return 1;
 }
 
 function setupFeedStructure() {
   clear(dom.feedContainer);
-  if (state.view === 'compact') {
-    const grid = el('div', { class: 'compact-grid', id: 'compactGrid' });
-    dom.feedContainer.appendChild(grid);
-    state.colCount = 0;
-    state.colEls = [];
-    state.colHeights = [];
-    return;
-  }
-
   const cols = computeMasonryCols();
   state.colCount = cols;
   state.colEls = [];
   state.colHeights = new Array(cols).fill(0);
 
-  const masonry = el('div', { class: 'masonry' });
+  const masonryClass = state.view === 'compact' ? 'masonry masonry--compact' : 'masonry';
+  const masonry = el('div', { class: masonryClass });
   masonry.style.setProperty('--cols', String(cols));
   for (let i = 0; i < cols; i += 1) {
     const col = el('div', { class: 'masonry__col' });
@@ -390,12 +722,49 @@ function estimateCardWeight(meme) {
   const cover = meme.assets && meme.assets[0];
   const w = Math.max(1, (cover && cover.width) || 480);
   const h = Math.max(1, (cover && cover.height) || 480);
-  const ratio = Math.min(Math.max(h / w, 0.25), 2.4);
-  let extra = 0.36;
-  if (meme.text_content) extra += 0.16;
-  if (meme.description) extra += 0.18;
-  if (Array.isArray(meme.tags) && meme.tags.length > 0) extra += 0.12;
-  return ratio + extra;
+  const ratio = Math.min(Math.max(h / w, 0.28), 2.4);
+  if (state.view === 'compact') {
+    return ratio;
+  }
+  // Streamlined card: header + single footer row (no OCR/desc on home card)
+  return ratio + 0.34;
+}
+
+function buildSimilarBadge(meme) {
+  if (state.specialMode !== 'similar' && state.specialMode !== 'image') return null;
+
+  const matchType = meme.match_type || 'visual';
+  if (matchType === 'tag') {
+    const shared = Array.isArray(meme.shared_tags) ? meme.shared_tags : [];
+    const label = shared.length > 0 ? `同款梗 · ${shared.length}标签` : '标签相似';
+    const tip = shared.length > 0 ? `共同标签：${shared.map((t) => `#${t}`).join('、')}` : '基于标签主题相似';
+    return el('span', {
+      class: 'meme-badge meme-badge--tag-sim',
+      title: tip,
+      style: { pointerEvents: 'auto' },
+      text: label,
+    });
+  }
+
+  const dist = meme.distance;
+  if (dist === undefined || dist === null) {
+    return el('span', { class: 'meme-badge meme-badge--visual', text: '画面相似' });
+  }
+  const isHigh = Number(dist) <= 6;
+  return el('span', {
+    class: isHigh ? 'meme-badge meme-badge--visual-high' : 'meme-badge meme-badge--visual',
+    title: `感知哈希距离：${dist}`,
+    style: { pointerEvents: 'auto' },
+    text: isHigh ? '高度相似' : '画面相似',
+  });
+}
+
+function closeAllMoreMenus(exceptMenu = null) {
+  qsa('.card-more-menu:not([hidden])', dom.feedContainer).forEach((menu) => {
+    if (menu !== exceptMenu) {
+      /** @type {HTMLElement} */ (menu).hidden = true;
+    }
+  });
 }
 
 function buildMemeCard(meme, terms) {
@@ -409,12 +778,12 @@ function buildMemeCard(meme, terms) {
   const animSrc = cover.preview_url || cover.url;
   const revealed = isMemeRevealed(meme);
   const isFav = state.favorites.has(meme.id);
-
-  // Badges (Spec 19.6 & 19.9)
-  const badges = [];
   const imgCount = meme.image_count || assets.length;
+
+  // Lightweight top-left badges ONLY (pure linear SVG icons, zero Emoji, zero action buttons on image!)
+  const badges = [];
   if (imgCount > 1) {
-    badges.push(el('span', { class: 'meme-badge', text: `📚 ${imgCount}` }));
+    badges.push(el('span', { class: 'meme-badge' }, [createSvgIcon('layers', 13), String(imgCount)]));
   }
   if (meme.is_animated) {
     badges.push(
@@ -428,16 +797,17 @@ function buildMemeCard(meme, terms) {
     );
   }
   if (meme.is_long) {
-    badges.push(el('span', { class: 'meme-badge', text: '📜 长图' }));
+    badges.push(el('span', { class: 'meme-badge' }, [createSvgIcon('scroll-tall', 13), '长图']));
   }
-  if (meme.distance !== undefined && meme.distance !== null) {
-    badges.push(el('span', { class: 'meme-badge meme-badge--dist', text: `距离 ${meme.distance}` }));
+  const simBadge = buildSimilarBadge(meme);
+  if (simBadge) {
+    badges.push(simBadge);
   }
 
   const imgEl = el('img', {
     class: revealed ? 'meme-media__img' : 'meme-media__img is-blurred',
     src: staticSrc,
-    alt: meme.title || `梗图 #${meme.id}`,
+    alt: meme.title || `吊图 #${meme.id}`,
     loading: 'lazy',
     decoding: 'async',
     dataset: {
@@ -470,74 +840,6 @@ function buildMemeCard(meme, terms) {
     );
   }
 
-  // Hover quick action buttons (Spec 19.4 & 19.5)
-  const quickBtns = [
-    el('button', {
-      type: 'button',
-      class: 'quick-btn',
-      dataset: { cardAction: 'copy-img', id: String(meme.id) },
-      title: '复制图片',
-      text: '📋',
-    }),
-  ];
-
-  if (meme.text_content) {
-    quickBtns.push(
-      el('button', {
-        type: 'button',
-        class: 'quick-btn',
-        dataset: { cardAction: 'copy-text', id: String(meme.id) },
-        title: '复制图中文字',
-        text: '文',
-      })
-    );
-  }
-
-  if (imgCount > 1) {
-    quickBtns.push(
-      el('button', {
-        type: 'button',
-        class: 'quick-btn',
-        dataset: { cardAction: 'stitch', id: String(meme.id) },
-        title: '拼成长图并复制',
-        text: '拼',
-      })
-    );
-  }
-
-  quickBtns.push(
-    el('button', {
-      type: 'button',
-      class: 'quick-btn',
-      dataset: { cardAction: 'download', id: String(meme.id) },
-      title: '下载原图',
-      text: '⬇',
-    }),
-    el('button', {
-      type: 'button',
-      class: isFav ? 'quick-btn is-fav' : 'quick-btn',
-      dataset: { cardAction: 'fav', id: String(meme.id) },
-      title: isFav ? '取消收藏' : '加入收藏',
-      text: isFav ? '★' : '☆',
-    }),
-    el('button', {
-      type: 'button',
-      class: 'quick-btn',
-      dataset: { cardAction: 'share', id: String(meme.id) },
-      title: '复制分享页链接',
-      text: '🔗',
-    }),
-    el('button', {
-      type: 'button',
-      class: 'quick-btn',
-      dataset: { cardAction: 'similar', id: String(meme.id) },
-      title: '找相似梗图',
-      text: '≈',
-    })
-  );
-
-  mediaChildren.push(el('div', { class: 'meme-hover-bar' }, quickBtns));
-
   if (state.view === 'compact') {
     mediaChildren.push(
       el('div', { class: 'compact-caption' }, [
@@ -546,16 +848,18 @@ function buildMemeCard(meme, terms) {
     );
   }
 
+  // Natural aspect ratio applied to BOTH card view and compact view (Round 3 §1)
   const mediaWrap = el(
     'div',
     {
       class: 'meme-media',
-      style: state.view === 'card' ? { aspectRatio: `${w} / ${clampedH}` } : undefined,
+      style: { aspectRatio: `${w} / ${clampedH}` },
       dataset: { cardAction: 'open', id: String(meme.id) },
     },
     mediaChildren
   );
 
+  // Compact View: natural aspect-ratio pure image + subtle hover title, ZERO buttons on image
   if (state.view === 'compact') {
     return el(
       'article',
@@ -564,95 +868,135 @@ function buildMemeCard(meme, terms) {
     );
   }
 
-  // Full Card Body (Spec 19.4)
-  const bodyChildren = [];
-  bodyChildren.push(
-    el('div', { class: 'meme-head' }, [
-      el('h3', { class: 'meme-title' }, [highlightText(meme.title || `#${meme.id}`, terms)]),
-      el('time', {
-        class: 'meme-time',
-        datetime: meme.posted_at || '',
-        title: formatLocalTime(meme.posted_at, { seconds: true }),
-        text: formatRelativeTime(meme.posted_at),
-      }),
-    ])
+  // Streamlined Card View (Round 3 §2):
+  // 1) Top Header (Title + Relative Time) ABOVE Image
+  const cardHead = el('div', { class: 'meme-head' }, [
+    el('h3', { class: 'meme-title' }, [highlightText(meme.title || `#${meme.id}`, terms)]),
+    el('time', {
+      class: 'meme-time',
+      datetime: meme.posted_at || '',
+      title: formatLocalTime(meme.posted_at, { seconds: true }),
+      text: formatRelativeTime(meme.posted_at),
+    }),
+  ]);
+
+  // 3) Single Compact Bottom Row: Tags (<=5 + '+N') on Left + '···' Menu on Bottom-Right
+  const allTags = Array.isArray(meme.tags) ? meme.tags : [];
+  const visibleTags = allTags.slice(0, MAX_VISIBLE_TAGS);
+  const overflowCount = allTags.length - visibleTags.length;
+  const tagNodes = visibleTags.map((tag) =>
+    el(
+      'button',
+      {
+        type: 'button',
+        class: 'meme-tag',
+        dataset: { cardAction: 'tag', tag },
+      },
+      ['#', highlightText(tag, terms)]
+    )
   );
-
-  if (meme.text_content) {
-    bodyChildren.push(
-      el(
-        'div',
-        {
-          class: 'meme-ocr is-collapsed',
-          dataset: { cardAction: 'toggle-ocr' },
-          title: '点击展开/收起图中文字',
-        },
-        [highlightText(meme.text_content, terms)]
-      )
-    );
-  }
-
-  if (meme.description) {
-    bodyChildren.push(
-      el('p', { class: 'meme-desc' }, [highlightText(meme.description, terms)])
-    );
-  }
-
-  const footChildren = [];
-  if (Array.isArray(meme.tags)) {
-    for (const tag of meme.tags) {
-      footChildren.push(
-        el(
-          'button',
-          {
-            type: 'button',
-            class: 'meme-tag',
-            dataset: { cardAction: 'tag', tag },
-          },
-          ['#', highlightText(tag, terms)]
-        )
-      );
-    }
-  }
-
-  const sourceHref = meme.discord_url || meme.original_url;
-  if (sourceHref) {
-    footChildren.push(
-      el('a', {
-        class: 'meme-source-link',
-        href: sourceHref,
-        target: '_blank',
-        rel: 'noopener noreferrer',
-        title: meme.source && meme.source.name ? `来源：${meme.source.name}` : '打开原始链接',
-        text: meme.discord_url ? '原帖 ↗' : '原链 ↗',
+  if (overflowCount > 0) {
+    tagNodes.push(
+      el('button', {
+        type: 'button',
+        class: 'meme-tag meme-tag--more',
+        dataset: { cardAction: 'open', id: String(meme.id) },
+        title: '点击打开灯箱查看全部标签',
+        text: `+${overflowCount}`,
       })
     );
   }
 
-  if (footChildren.length > 0) {
-    bodyChildren.push(el('div', { class: 'meme-foot' }, footChildren));
+  const moreItems = [
+    el('button', {
+      type: 'button',
+      class: 'card-more-item',
+      dataset: { cardAction: 'copy-img', id: String(meme.id) },
+      text: '复制图片',
+    }),
+    el('button', {
+      type: 'button',
+      class: 'card-more-item',
+      dataset: { cardAction: 'similar', id: String(meme.id) },
+      text: '找相似',
+    }),
+    el(
+      'button',
+      {
+        type: 'button',
+        class: isFav ? 'card-more-item is-fav' : 'card-more-item',
+        dataset: { cardAction: 'fav', id: String(meme.id) },
+      },
+      [createSvgIcon(isFav ? 'star-filled' : 'star', 14), isFav ? '取消收藏' : '加入收藏']
+    ),
+    el('button', {
+      type: 'button',
+      class: 'card-more-item',
+      dataset: { cardAction: 'download', id: String(meme.id) },
+      text: '下载原图',
+    }),
+  ];
+  if (meme.text_content) {
+    moreItems.push(
+      el('button', {
+        type: 'button',
+        class: 'card-more-item',
+        dataset: { cardAction: 'copy-text', id: String(meme.id) },
+        text: '复制图中文字',
+      })
+    );
   }
+  moreItems.push(
+    el('button', {
+      type: 'button',
+      class: 'card-more-item',
+      dataset: { cardAction: 'share', id: String(meme.id) },
+      text: '复制分享链接',
+    })
+  );
+  if (imgCount > 1) {
+    moreItems.push(
+      el('button', {
+        type: 'button',
+        class: 'card-more-item',
+        dataset: { cardAction: 'stitch-copy', id: String(meme.id) },
+        text: '拼成长图并复制',
+      }),
+      el('button', {
+        type: 'button',
+        class: 'card-more-item',
+        dataset: { cardAction: 'stitch-download', id: String(meme.id) },
+        text: '拼成长图并下载',
+      })
+    );
+  }
+
+  const moreWrap = el('div', { class: 'card-more-wrap' }, [
+    el('button', {
+      type: 'button',
+      class: 'card-more-btn',
+      dataset: { cardAction: 'toggle-more', id: String(meme.id) },
+      title: '更多操作',
+      'aria-label': '更多操作',
+      text: '···',
+    }),
+    el('div', { class: 'card-more-menu', hidden: true }, moreItems),
+  ]);
+
+  const cardFoot = el('div', { class: 'meme-foot' }, [
+    tagNodes.length > 0 ? el('div', { class: 'meme-tags' }, tagNodes) : null,
+    moreWrap,
+  ]);
 
   return el(
     'article',
     { class: 'meme-card', dataset: { memeId: String(meme.id) } },
-    [mediaWrap, el('div', { class: 'meme-body' }, bodyChildren)]
+    [cardHead, mediaWrap, cardFoot]
   );
 }
 
 function appendCardsToFeed(memes) {
   const terms = extractHighlightTerms(state.q);
-  if (state.view === 'compact') {
-    const grid = qs('#compactGrid', dom.feedContainer);
-    if (!grid) return;
-    const frag = document.createDocumentFragment();
-    for (const meme of memes) {
-      frag.appendChild(buildMemeCard(meme, terms));
-    }
-    grid.appendChild(frag);
-    return;
-  }
-
   if (state.colEls.length === 0) {
     setupFeedStructure();
   }
@@ -675,6 +1019,7 @@ function rerenderAllItems() {
   if (state.items.length > 0) {
     appendCardsToFeed(state.items);
   }
+  renderModeBanner();
   renderEmptyState();
 }
 
@@ -691,12 +1036,15 @@ function renderEmptyState() {
     dom.emptyContainer.appendChild(
       el('div', { class: 'empty-box' }, [
         el('h2', { class: 'empty-box__title', text: '收藏夹还是空的' }),
-        el('p', { class: 'empty-box__desc', text: '浏览梗图时点击卡片右下角的 ☆ 即可收藏到本地浏览器。' }),
+        el('p', {
+          class: 'empty-box__desc',
+          text: '浏览吊图时点击卡片右下角 ··· 菜单中的「加入收藏」即可收藏到本地浏览器。',
+        }),
         el('button', {
           type: 'button',
           class: 'ms-btn ms-btn--primary',
           dataset: { emptyAction: 'exit-fav' },
-          text: '返回浏览全部梗图',
+          text: '返回浏览全部吊图',
         }),
       ])
     );
@@ -706,7 +1054,6 @@ function renderEmptyState() {
   const hasQueryOrFilter =
     Boolean(state.q) ||
     state.type !== 'all' ||
-    Boolean(state.sourceId) ||
     Boolean(state.from) ||
     Boolean(state.to) ||
     state.hideSensitive ||
@@ -718,14 +1065,22 @@ function renderEmptyState() {
         el('h2', { class: 'empty-box__title', text: '图库正在初始化' }),
         el('p', {
           class: 'empty-box__desc',
-          text: '后台正在抓取或使用 AI 分析梗图，分析成功的梗图会自动展示在这里。',
+          text: '系统正在抓取或使用 AI 分析吊图，你可以点击右上角「进度」实时查看处理速度与预计剩余时间。',
         }),
-        el('button', {
-          type: 'button',
-          class: 'ms-btn',
-          dataset: { emptyAction: 'reload' },
-          text: '刷新看看',
-        }),
+        el('div', { style: { display: 'flex', justifyContent: 'center', gap: '10px' } }, [
+          el('button', {
+            type: 'button',
+            class: 'ms-btn ms-btn--primary',
+            dataset: { emptyAction: 'open-status' },
+            text: '查看实时进度',
+          }),
+          el('button', {
+            type: 'button',
+            class: 'ms-btn',
+            dataset: { emptyAction: 'reload' },
+            text: '刷新看看',
+          }),
+        ]),
       ])
     );
     return;
@@ -733,7 +1088,7 @@ function renderEmptyState() {
 
   dom.emptyContainer.appendChild(
     el('div', { class: 'empty-box' }, [
-      el('h2', { class: 'empty-box__title', text: '没有找到匹配的梗图' }),
+      el('h2', { class: 'empty-box__title', text: '没有找到匹配的吊图' }),
       el('p', {
         class: 'empty-box__desc',
         text: '试试缩短关键词、用「词A | 词B」放宽条件、使用 #标签 搜索，或清除当前筛选条件。',
@@ -792,7 +1147,6 @@ async function loadMemes(reset = false) {
       sort: state.sort,
       seed: state.sort === 'random' ? state.seed : undefined,
       type: state.type !== 'all' ? state.type : undefined,
-      source_id: state.sourceId || undefined,
       from: state.from || undefined,
       to: state.to || undefined,
       hide_sensitive: state.hideSensitive ? true : undefined,
@@ -817,14 +1171,13 @@ async function loadMemes(reset = false) {
     }
   } catch (err) {
     if (token !== state.requestToken) return;
-    showToast(err instanceof Error ? err.message : '加载梗图失败', 'error');
+    showToast(err instanceof Error ? err.message : '加载吊图失败', 'error');
     state.hasMore = false;
   } finally {
     if (token === state.requestToken) {
       state.loading = false;
       dom.loadingIndicator.hidden = true;
       renderEmptyState();
-      // Fix B-34: continue loading if first page did not fill the viewport
       window.requestAnimationFrame(checkSentinelFill);
     }
   }
@@ -843,25 +1196,11 @@ async function loadInitialMeta() {
       }
     }
   } catch {
-    // ignore stats failure on initial load
-  }
-
-  try {
-    const sources = await apiGet('/api/sources');
-    if (Array.isArray(sources)) {
-      clear(dom.filterSource);
-      dom.filterSource.appendChild(el('option', { value: '', text: '全部来源' }));
-      for (const src of sources) {
-        dom.filterSource.appendChild(el('option', { value: String(src.id), text: src.name || `#${src.id}` }));
-      }
-      dom.filterSource.value = state.sourceId;
-    }
-  } catch {
-    // ignore sources failure
+    // ignore stats failure
   }
 }
 
-/* ---------------- Reverse Image Search & Find Similar ---------------- */
+/* ---------------- Reverse Image Search & Improved Find Similar ---------------- */
 
 async function runReverseImageSearch(file) {
   dom.imgSearchModal.hidden = true;
@@ -874,15 +1213,11 @@ async function runReverseImageSearch(file) {
   setupFeedStructure();
   dom.emptyContainer.hidden = true;
   dom.loadingIndicator.hidden = false;
-
-  if (state.specialThumbUrl) {
-    URL.revokeObjectURL(state.specialThumbUrl);
-    state.specialThumbUrl = '';
-  }
+  setSpecialThumb('', false);
 
   try {
     const resizedBlob = await resizeImageForSearch(file, 128);
-    state.specialThumbUrl = URL.createObjectURL(resizedBlob);
+    setSpecialThumb(URL.createObjectURL(resizedBlob), true);
     state.specialTitle = '正在以图搜图…';
     syncControlsFromState();
 
@@ -894,7 +1229,7 @@ async function runReverseImageSearch(file) {
     const list = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
     state.items = list;
     for (const item of list) state.itemById.set(item.id, item);
-    state.specialTitle = `以图搜图结果：共找到 ${list.length} 张相似梗图（距离 ≤ 12）`;
+    state.specialTitle = `以图搜图结果：共找到 ${list.length} 张画面相似的吊图`;
     syncControlsFromState();
     appendCardsToFeed(list);
   } catch (err) {
@@ -911,6 +1246,21 @@ async function runReverseImageSearch(file) {
   }
 }
 
+function buildSimilarSummaryText(title, list) {
+  if (list.length === 0) {
+    return `暂未找到与「${title}」相似的吊图`;
+  }
+  const visualCount = list.filter((m) => (m.match_type || 'visual') === 'visual').length;
+  const tagCount = list.filter((m) => m.match_type === 'tag').length;
+  if (visualCount > 0 && tagCount > 0) {
+    return `与「${title}」相似的吊图（共 ${list.length} 张：${visualCount} 张画面相似，${tagCount} 张标签相似）`;
+  }
+  if (visualCount > 0) {
+    return `与「${title}」相似的吊图（共 ${visualCount} 张画面相似）`;
+  }
+  return `与「${title}」相似的吊图（共 ${tagCount} 张标签相似）`;
+}
+
 async function runFindSimilar(meme) {
   const token = ++state.requestToken;
   state.specialMode = 'similar';
@@ -918,13 +1268,13 @@ async function runFindSimilar(meme) {
   state.loading = true;
   state.items = [];
   state.itemById.clear();
-  if (state.specialThumbUrl) {
-    URL.revokeObjectURL(state.specialThumbUrl);
-    state.specialThumbUrl = '';
-  }
+
   const cover = meme.assets && meme.assets[0];
   const thumbUrl = cover ? cover.thumb_url || cover.url : '';
-  state.specialTitle = `正在查找与「${meme.title || `#${meme.id}`}」相似的梗图…`;
+  const refTitle = meme.title || `#${meme.id}`;
+  setSpecialThumb(thumbUrl, false);
+  state.specialTitle = `正在查找与「${refTitle}」相似的吊图…`;
+
   setupFeedStructure();
   dom.emptyContainer.hidden = true;
   dom.loadingIndicator.hidden = false;
@@ -937,30 +1287,14 @@ async function runFindSimilar(meme) {
     const list = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
     state.items = list;
     for (const item of list) state.itemById.set(item.id, item);
-    state.specialTitle = `与「${meme.title || `#${meme.id}`}」相似的梗图（共 ${list.length} 张）`;
-    if (thumbUrl) {
-      // Non-blob URL, safe to display directly
-      clear(dom.modeBanner);
-      dom.modeBanner.append(
-        el('div', { class: 'mode-banner__info' }, [
-          el('img', { class: 'mode-banner__thumb', src: thumbUrl, alt: meme.title || '' }),
-          el('span', { text: state.specialTitle }),
-        ]),
-        el('button', {
-          type: 'button',
-          class: 'ms-btn',
-          dataset: { bannerAction: 'exit-special' },
-          text: '返回常规浏览',
-        })
-      );
-      dom.modeBanner.hidden = false;
-    } else {
-      renderModeBanner();
-    }
+    state.specialTitle = buildSimilarSummaryText(refTitle, list);
+    renderModeBanner();
     appendCardsToFeed(list);
   } catch (err) {
     if (token !== state.requestToken) return;
-    showToast(err instanceof Error ? err.message : '查找相似梗图失败', 'error');
+    showToast(err instanceof Error ? err.message : '查找相似吊图失败', 'error');
+    state.specialTitle = `查找与「${refTitle}」相似的吊图失败`;
+    renderModeBanner();
   } finally {
     if (token === state.requestToken) {
       state.loading = false;
@@ -1041,10 +1375,13 @@ const fetchTagSuggestions = debounce(async () => {
   try {
     const res = await apiGet('/api/tags/suggest', { prefix: queryPrefix });
     const rawList = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
-    state.suggestItems = rawList.slice(0, 12).map((entry) => {
-      if (typeof entry === 'string') return { tag: entry };
-      return { tag: String(entry.tag || ''), count: entry.count };
-    }).filter((x) => x.tag);
+    state.suggestItems = rawList
+      .slice(0, 12)
+      .map((entry) => {
+        if (typeof entry === 'string') return { tag: entry };
+        return { tag: String(entry.tag || ''), count: entry.count };
+      })
+      .filter((x) => x.tag);
     state.suggestIndex = state.suggestItems.length > 0 ? 0 : -1;
     renderSuggestDropdown();
   } catch {
@@ -1058,14 +1395,18 @@ async function togglePopularTagsDrawer() {
   dom.toggleTagsDrawerBtn.classList.toggle('is-active', willOpen);
   if (willOpen && !state.popularTagsLoaded) {
     clear(dom.popularTagsList);
-    dom.popularTagsList.appendChild(el('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' }, text: '正在加载热门标签…' }));
+    dom.popularTagsList.appendChild(
+      el('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' }, text: '正在加载热门标签…' })
+    );
     try {
       const list = await apiGet('/api/tags/popular', { limit: 60 });
       state.popularTagsLoaded = true;
       state.popularTagsCache = Array.isArray(list) ? list : [];
       clear(dom.popularTagsList);
       if (state.popularTagsCache.length === 0) {
-        dom.popularTagsList.appendChild(el('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' }, text: '暂无热门标签' }));
+        dom.popularTagsList.appendChild(
+          el('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' }, text: '暂无热门标签' })
+        );
         return;
       }
       for (const item of state.popularTagsCache) {
@@ -1086,7 +1427,9 @@ async function togglePopularTagsDrawer() {
       }
     } catch {
       clear(dom.popularTagsList);
-      dom.popularTagsList.appendChild(el('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' }, text: '加载热门标签失败' }));
+      dom.popularTagsList.appendChild(
+        el('span', { style: { color: 'var(--text-muted)', fontSize: '0.85rem' }, text: '加载热门标签失败' })
+      );
     }
   }
 }
@@ -1096,6 +1439,7 @@ function triggerSearchQuery(nextQuery) {
   const prevHadQuery = Boolean(state.q);
   state.q = trimmed;
   state.specialMode = null;
+  setSpecialThumb('', false);
 
   if (trimmed && !prevHadQuery && state.sort === 'time') {
     state.sort = 'relevance';
@@ -1119,22 +1463,16 @@ function bindEvents() {
     state.q = '';
     state.sort = 'time';
     state.type = 'all';
-    state.sourceId = '';
     state.from = '';
     state.to = '';
     state.hideSensitive = false;
     state.favOnly = false;
     state.specialMode = null;
+    setSpecialThumb('', false);
     syncControlsFromState();
     writeStateToUrl(false);
     loadMemes(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  });
-
-  // Mobile menu collapse
-  dom.mobileMenuBtn.addEventListener('click', () => {
-    const open = dom.headerToolbar.classList.toggle('is-open');
-    dom.mobileMenuBtn.setAttribute('aria-expanded', String(open));
   });
 
   // Search form & input
@@ -1203,7 +1541,21 @@ function bindEvents() {
     triggerSearchQuery(ex);
   });
 
-  // Sort buttons & random reroll
+  // Public real-time status modal
+  dom.openStatusBtn.addEventListener('click', openStatusModal);
+  dom.closeStatusBtn.addEventListener('click', closeStatusModal);
+  dom.refreshStatusBtn.addEventListener('click', () => fetchPublicStatus());
+  dom.statusModal.addEventListener('click', (e) => {
+    if (e.target === dom.statusModal) closeStatusModal();
+  });
+
+  // Theme toggle
+  dom.themeToggleBtn.addEventListener('click', () => {
+    toggleTheme();
+    syncThemeUi();
+  });
+
+  // Sort pills & random reroll
   delegate(dom.sortGroup, 'click', '[data-sort]', (_e, btn) => {
     if (/** @type {HTMLButtonElement} */ (btn).disabled) return;
     const nextSort = btn.dataset.sort || 'time';
@@ -1213,6 +1565,7 @@ function bindEvents() {
       state.seed = randomSeed();
     }
     state.specialMode = null;
+    setSpecialThumb('', false);
     syncControlsFromState();
     writeStateToUrl(false);
     loadMemes(true);
@@ -1223,10 +1576,23 @@ function bindEvents() {
     state.sort = 'random';
     state.seed = randomSeed();
     state.specialMode = null;
+    setSpecialThumb('', false);
     syncControlsFromState();
     writeStateToUrl(true);
     loadMemes(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+
+  // Quick type pills (Layer 2)
+  delegate(dom.quickTypeGroup, 'click', '[data-quick-type]', (_e, btn) => {
+    const nextType = btn.dataset.quickType || 'all';
+    if (nextType === state.type && !state.specialMode) return;
+    state.type = nextType;
+    state.specialMode = null;
+    setSpecialThumb('', false);
+    syncControlsFromState();
+    writeStateToUrl(false);
+    loadMemes(true);
   });
 
   // Filter popover
@@ -1240,18 +1606,17 @@ function bindEvents() {
 
   const applyFiltersFromControls = () => {
     state.type = dom.filterType.value || 'all';
-    state.sourceId = dom.filterSource.value || '';
     state.from = dom.filterFrom.value || '';
     state.to = dom.filterTo.value || '';
     state.hideSensitive = dom.filterHideSensitive.checked;
     state.specialMode = null;
+    setSpecialThumb('', false);
     syncControlsFromState();
     writeStateToUrl(false);
     loadMemes(true);
   };
 
   dom.filterType.addEventListener('change', applyFiltersFromControls);
-  dom.filterSource.addEventListener('change', applyFiltersFromControls);
   dom.filterFrom.addEventListener('change', applyFiltersFromControls);
   dom.filterTo.addEventListener('change', applyFiltersFromControls);
   dom.filterHideSensitive.addEventListener('change', applyFiltersFromControls);
@@ -1268,7 +1633,6 @@ function bindEvents() {
 
   dom.resetFilterBtn.addEventListener('click', () => {
     state.type = 'all';
-    state.sourceId = '';
     state.from = '';
     state.to = '';
     state.hideSensitive = false;
@@ -1312,15 +1676,10 @@ function bindEvents() {
   dom.toggleFavModeBtn.addEventListener('click', () => {
     state.favOnly = !state.favOnly;
     state.specialMode = null;
+    setSpecialThumb('', false);
     syncControlsFromState();
     writeStateToUrl(false);
     loadMemes(true);
-  });
-
-  // Theme toggle
-  dom.themeToggleBtn.addEventListener('click', () => {
-    toggleTheme();
-    syncThemeUi();
   });
 
   // Mode banner & empty state actions
@@ -1328,6 +1687,7 @@ function bindEvents() {
     const act = btn.dataset.bannerAction;
     if (act === 'exit-special') {
       state.specialMode = null;
+      setSpecialThumb('', false);
       syncControlsFromState();
       loadMemes(true);
     } else if (act === 'exit-fav') {
@@ -1345,19 +1705,22 @@ function bindEvents() {
       syncControlsFromState();
       writeStateToUrl(false);
       loadMemes(true);
+    } else if (act === 'open-status') {
+      openStatusModal();
     } else if (act === 'reload') {
       loadInitialMeta();
+      fetchPublicStatus();
       loadMemes(true);
     } else if (act === 'reset-all') {
       state.q = '';
       state.sort = 'time';
       state.type = 'all';
-      state.sourceId = '';
       state.from = '';
       state.to = '';
       state.hideSensitive = false;
       state.favOnly = false;
       state.specialMode = null;
+      setSpecialThumb('', false);
       syncControlsFromState();
       writeStateToUrl(false);
       loadMemes(true);
@@ -1367,15 +1730,24 @@ function bindEvents() {
   // Feed card delegated actions
   delegate(dom.feedContainer, 'click', '[data-card-action]', async (e, target) => {
     const action = target.dataset.cardAction;
-    if (action === 'toggle-ocr') {
-      e.stopPropagation();
-      target.classList.toggle('is-collapsed');
-      return;
-    }
+
     if (action === 'tag') {
       e.stopPropagation();
+      closeAllMoreMenus();
       const tag = target.dataset.tag || '';
       if (tag) triggerSearchQuery(`#${tag}`);
+      return;
+    }
+
+    if (action === 'toggle-more') {
+      e.stopPropagation();
+      const wrap = target.closest('.card-more-wrap');
+      const menu = wrap ? /** @type {HTMLElement | null} */ (wrap.querySelector('.card-more-menu')) : null;
+      if (menu) {
+        const willOpen = menu.hidden;
+        closeAllMoreMenus(menu);
+        menu.hidden = !willOpen;
+      }
       return;
     }
 
@@ -1409,6 +1781,7 @@ function bindEvents() {
 
     if (action === 'copy-img') {
       e.stopPropagation();
+      closeAllMoreMenus();
       if (meme.assets && meme.assets[0]) {
         try {
           await copyAssetImage(meme.assets[0]);
@@ -1421,16 +1794,21 @@ function bindEvents() {
 
     if (action === 'copy-text') {
       e.stopPropagation();
+      closeAllMoreMenus();
       const ok = await copyText(meme.text_content || meme.title || '');
       showToast(ok ? '图中文字已复制' : '复制失败', ok ? 'success' : 'error');
       return;
     }
 
-    if (action === 'stitch') {
+    if (action === 'stitch-copy' || action === 'stitch-download') {
       e.stopPropagation();
+      closeAllMoreMenus();
       if (Array.isArray(meme.assets) && meme.assets.length > 1) {
         try {
-          await stitchAndOutput(meme.assets, { mode: 'copy', filename: `meme-${meme.id}-long.png` });
+          await stitchAndOutput(meme.assets, {
+            mode: action === 'stitch-download' ? 'download' : 'copy',
+            filename: `meme-${meme.id}-long.png`,
+          });
         } catch (err) {
           showToast(err instanceof Error ? err.message : '拼接长图失败', 'error');
         }
@@ -1440,6 +1818,7 @@ function bindEvents() {
 
     if (action === 'download') {
       e.stopPropagation();
+      closeAllMoreMenus();
       if (meme.assets && meme.assets[0]) {
         downloadUrl(meme.assets[0].url);
       }
@@ -1448,16 +1827,19 @@ function bindEvents() {
 
     if (action === 'fav') {
       e.stopPropagation();
+      closeAllMoreMenus();
       if (state.favorites.has(id)) {
         state.favorites.delete(id);
         target.classList.remove('is-fav');
-        target.textContent = '☆';
-        target.title = '加入收藏';
+        clear(target);
+        target.append(createSvgIcon('star', 14), '加入收藏');
+        showToast('已移出收藏夹', 'info');
       } else {
         state.favorites.add(id);
         target.classList.add('is-fav');
-        target.textContent = '★';
-        target.title = '取消收藏';
+        clear(target);
+        target.append(createSvgIcon('star-filled', 14), '取消收藏');
+        showToast('已加入收藏夹', 'success');
       }
       saveFavorites(state.favorites);
       syncFavBadge();
@@ -1469,6 +1851,7 @@ function bindEvents() {
 
     if (action === 'share') {
       e.stopPropagation();
+      closeAllMoreMenus();
       const sharePath = meme.share_url || `/m/${meme.id}`;
       const absUrl = new URL(sharePath, window.location.origin).href;
       const ok = await copyText(absUrl);
@@ -1478,14 +1861,15 @@ function bindEvents() {
 
     if (action === 'similar') {
       e.stopPropagation();
+      closeAllMoreMenus();
       runFindSimilar(meme);
       return;
     }
 
     if (action === 'open') {
-      // Ignore clicks originating on inner buttons/links
       const rawEl = e.target instanceof Element ? e.target : null;
-      if (rawEl && rawEl.closest('.meme-hover-bar, .sensitive-overlay')) return;
+      if (rawEl && rawEl.closest('.sensitive-overlay')) return;
+      closeAllMoreMenus();
       openLightbox(meme, {
         initialIndex: 0,
         revealed: isMemeRevealed(meme),
@@ -1507,7 +1891,7 @@ function bindEvents() {
     }
   });
 
-  // Animated GIF preview on mouse hover (Spec 19.6)
+  // Animated GIF preview on mouse hover
   dom.feedContainer.addEventListener(
     'pointerenter',
     (e) => {
@@ -1596,7 +1980,7 @@ function bindEvents() {
     }
   });
 
-  // Close popovers when clicking outside
+  // Close popovers & card menus when clicking outside
   document.addEventListener('click', (e) => {
     const t = /** @type {Node} */ (e.target);
     if (!dom.searchArea.contains(t)) {
@@ -1607,9 +1991,13 @@ function bindEvents() {
       dom.filterPopover.hidden = true;
       dom.toggleFilterBtn.setAttribute('aria-expanded', 'false');
     }
+    const elTarget = t instanceof Element ? t : null;
+    if (!elTarget || !elTarget.closest('.card-more-wrap')) {
+      closeAllMoreMenus();
+    }
   });
 
-  // Keyboard shortcuts (`/` and `Ctrl+K` / `Meta+K` focus search; `Esc` closes popovers)
+  // Keyboard shortcuts (`/` and `Ctrl+K` / `Meta+K` focus search; `Esc` closes popovers/modals)
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -1624,7 +2012,7 @@ function bindEvents() {
         active instanceof HTMLTextAreaElement ||
         active instanceof HTMLSelectElement ||
         (active instanceof HTMLElement && active.isContentEditable);
-      if (!isEditable && !document.querySelector('.ms-lightbox')) {
+      if (!isEditable && !document.querySelector('.ms-lightbox') && !state.statusModalOpen && dom.imgSearchModal.hidden) {
         e.preventDefault();
         dom.searchInput.focus();
         dom.searchInput.select();
@@ -1633,21 +2021,33 @@ function bindEvents() {
     }
     if (e.key === 'Escape') {
       hideSuggest();
+      closeAllMoreMenus();
       dom.syntaxPopover.hidden = true;
       dom.filterPopover.hidden = true;
       dom.imgSearchModal.hidden = true;
+      closeStatusModal();
     }
   });
 
-  // Window resize -> redistribute masonry columns if column count changed
+  // Visibility-aware status polling pause/resume
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (state.statusTimer !== null) {
+        window.clearTimeout(state.statusTimer);
+        state.statusTimer = null;
+      }
+    } else {
+      fetchPublicStatus().then(scheduleStatusPoll);
+    }
+  });
+
+  // Window resize -> redistribute masonry columns for BOTH card and compact views (Round 3 §1)
   window.addEventListener(
     'resize',
     debounce(() => {
-      if (state.view === 'card') {
-        const nextCols = computeMasonryCols();
-        if (nextCols !== state.colCount && state.items.length > 0) {
-          rerenderAllItems();
-        }
+      const nextCols = computeMasonryCols();
+      if (nextCols !== state.colCount && state.items.length > 0) {
+        rerenderAllItems();
       }
     }, 150)
   );
@@ -1696,6 +2096,7 @@ function bootstrap() {
   bindEvents();
   loadInitialMeta();
   loadMemes(true);
+  fetchPublicStatus().then(scheduleStatusPoll);
 }
 
 bootstrap();

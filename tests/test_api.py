@@ -344,7 +344,7 @@ def test_share_page_opengraph_normal_gif_and_sensitive_rules(
     assert 'property="og:image:width"' not in head_part
     assert 'property="og:description" content="（敏感内容，点击查看）"' in head_part
     assert 'property="og:title" content="[剧透] 大结局剧透"' in head_part
-    assert "<title>[剧透] 大结局剧透 - Meme Search</title>" in head_part
+    assert "<title>[剧透] 大结局剧透 - 吊图一堆</title>" in head_part
 
     # 3. NSFW 内容：同样不输出 og:image，标题前加 [NSFW]
     nsfw_id = _upload_and_mark_success(
@@ -360,6 +360,11 @@ def test_share_page_opengraph_normal_gif_and_sensitive_rules(
     assert "NSFW 原始描述不应出现在 OG 中" not in nsfw_head
     assert 'property="og:description" content="（敏感内容，点击查看）"' in nsfw_head
     assert 'property="og:title" content="[NSFW] 工作不宜"' in nsfw_head
+
+    # 4. 不存在的分享页 404 标题同步为「吊图一堆」
+    missing_share = client.get("/m/999999")
+    assert missing_share.status_code == 404
+    assert "<title>404 未找到 - 吊图一堆</title>" in missing_share.text
 
 
 def test_export_json_streams_all_metadata_and_excludes_secrets(
@@ -471,7 +476,7 @@ def test_public_html_pages_and_reverse_image_search(
         tags=["猫咪", "橘猫"],
     )
 
-    # 以图搜图命中距离 0
+    # 以图搜图命中距离 0 且 match_type="visual"
     img_search = client.post(
         "/api/search/image",
         files={"file": ("query.png", sample_bytes, "image/png")},
@@ -481,6 +486,8 @@ def test_public_html_pages_and_reverse_image_search(
     assert len(hits) >= 1
     assert hits[0]["id"] == mid
     assert hits[0]["distance"] == 0
+    assert hits[0]["match_type"] == "visual"
+    assert hits[0]["shared_tags"] == []
 
     # 非图片返回 400；超过 1MB 返回 413
     bad_img = client.post(
@@ -841,3 +848,149 @@ def test_admin_sources_crud_inheritance_remote_import_and_tools(
     assert "eta_s" in st_data["maintenance"]
     assert admin_client.post("/api/admin/ai/resume").status_code == 200
     assert admin_client.post("/api/admin/ai/reset-failed").status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# 4. 第二轮新增：免登录公开 /api/status 与两层找相似 (/api/memes/{id}/similar)
+# ---------------------------------------------------------------------------
+
+
+def test_public_status_endpoint_no_auth_and_no_sensitive_leaks(
+    client: TestClient, admin_client: TestClient, admin_key: str
+) -> None:
+    from app.logbuf import append_log
+    from app.services import worker
+
+    secret_marker = "SECRET_INTERNAL_LOG_TOKEN_XYZ987"
+    secret_pause = "401 Unauthorized sk-secret-leak-check"
+    append_log("ERROR", f"内部异常日志 {secret_marker}")
+    worker.pause_ai(secret_pause, by_auth=True)
+    try:
+        _upload_and_mark_success(
+            admin_client,
+            img_bytes=_make_png_bytes((25, 130, 210), marker=81),
+            title="公开状态可见梗图",
+            tags=["进度测试"],
+        )
+        up_pending = admin_client.post(
+            "/api/admin/import/upload",
+            files=[("files", ("p.png", _make_png_bytes((210, 130, 25), marker=82), "image/png"))],
+        )
+        assert up_pending.status_code == 200
+        pending_id = int(up_pending.json()["items"][0]["meme_id"])
+        with session_scope() as session:
+            m = session.get(Meme, pending_id)
+            assert m is not None
+            m.title = "未发布内部标题_UNPUBLISHED_999"
+
+        # 清除登录态，确保未登录客户端可直接访问 GET /api/status
+        client.cookies.clear()
+        resp = client.get("/api/status")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+
+        # 结构校验（ROUND2_SPEC §2）
+        for key in ("fetch", "ai", "maintenance", "last_fetch", "last_ai", "summary"):
+            assert key in data
+        assert "rate_per_min" in data["ai"]
+        assert "eta_s" in data["ai"]
+        assert "active_count" in data["ai"]
+        assert "eta_s" in data["maintenance"]
+        assert data["summary"] == {
+            "total": 2,
+            "success": 1,
+            "pending": 1,
+            "failed": 0,
+        }
+
+        # 安全防泄露校验（SEC-06）
+        assert "logs" not in data
+        assert "latest_seq" not in data
+        assert "pause_reason" not in data["ai"]
+        assert "current" not in data["ai"]
+        raw = resp.text
+        assert secret_marker not in raw
+        assert secret_pause not in raw
+        assert admin_key not in raw
+        assert "未发布内部标题_UNPUBLISHED_999" not in raw
+    finally:
+        worker.resume_ai()
+
+
+def test_similar_memes_returns_visual_and_tag_tiers_with_new_fields(
+    client: TestClient, admin_client: TestClient
+) -> None:
+    # 构造 1 张目标图、1 张画面相近图（同底图微调）、1 张画面完全不同但共享冷门标签的图、1 张完全无关图
+    base_img = _make_png_bytes((35, 110, 190), size=(128, 128), marker=1)
+
+    near_im = Image.open(io.BytesIO(base_img)).convert("RGB")
+    ImageDraw.Draw(near_im).rectangle([2, 2, 10, 10], fill=(250, 10, 10))
+    near_buf = io.BytesIO()
+    near_im.save(near_buf, format="PNG")
+    near_img = near_buf.getvalue()
+
+    # 棋盘格高频图，与纯矩形底图感知哈希差距极大
+    diff_im = Image.new("RGB", (128, 128), (255, 255, 255))
+    diff_draw = ImageDraw.Draw(diff_im)
+    for y in range(0, 128, 16):
+        for x in range(0, 128, 16):
+            if ((x // 16) + (y // 16)) % 2 == 0:
+                diff_draw.rectangle([x, y, x + 15, y + 15], fill=(10, 10, 10))
+    diff_buf = io.BytesIO()
+    diff_im.save(diff_buf, format="PNG")
+    diff_img = diff_buf.getvalue()
+
+    # 另一张不同的斜纹无关图
+    unrel_im = Image.new("RGB", (128, 128), (240, 220, 40))
+    unrel_draw = ImageDraw.Draw(unrel_im)
+    for k in range(-128, 256, 12):
+        unrel_draw.line([(k, 0), (k + 128, 128)], fill=(180, 20, 140), width=4)
+    unrel_buf = io.BytesIO()
+    unrel_im.save(unrel_buf, format="PNG")
+    unrel_img = unrel_buf.getvalue()
+
+    target_id = _upload_and_mark_success(
+        admin_client,
+        img_bytes=base_img,
+        title="物理学圣手",
+        tags=["物理学圣手", "量子力学", "冷门系列"],
+    )
+    visual_id = _upload_and_mark_success(
+        admin_client,
+        img_bytes=near_img,
+        title="物理学圣手改字版",
+        tags=["物理学圣手", "二创"],
+    )
+    tag_id = _upload_and_mark_success(
+        admin_client,
+        img_bytes=diff_img,
+        title="量子力学同款梗",
+        tags=["物理学圣手", "量子力学", "冷门系列"],
+    )
+    unrelated_id = _upload_and_mark_success(
+        admin_client,
+        img_bytes=unrel_img,
+        title="完全无关的风景图",
+        tags=["风景", "海边"],
+    )
+
+    resp = client.get(f"/api/memes/{target_id}/similar")
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["items"]
+    ids = [it["id"] for it in items]
+
+    assert target_id not in ids
+    assert unrelated_id not in ids
+    assert visual_id in ids
+    assert tag_id in ids
+
+    by_id = {it["id"]: it for it in items}
+    assert by_id[visual_id]["match_type"] == "visual"
+    assert isinstance(by_id[visual_id]["distance"], int)
+    assert "物理学圣手" in by_id[visual_id]["shared_tags"]
+
+    assert by_id[tag_id]["match_type"] == "tag"
+    assert by_id[tag_id]["distance"] is None
+    assert set(by_id[tag_id]["shared_tags"]) >= {"物理学圣手", "量子力学"}
+    # 视觉命中排在标签命中之前
+    assert ids.index(visual_id) < ids.index(tag_id)

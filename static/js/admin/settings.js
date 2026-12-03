@@ -177,7 +177,7 @@ export function createSettingsTab(container, ctx) {
   function buildSettingField(item) {
     const badges = [];
     if (item.locked) {
-      badges.push(el('span', { class: 'adm-badge adm-badge-warning', text: '🔒 由环境变量锁定' }));
+      badges.push(el('span', { class: 'adm-badge adm-badge-warning', text: '由环境变量锁定' }));
     } else if (item.secret) {
       badges.push(
         el('span', {
@@ -410,23 +410,23 @@ export function createSettingsTab(container, ctx) {
 
       const lines = [];
       if (ok) {
-        lines.push(`✅ Token 验证通过${botName ? ` · Bot: ${botName}` : ''}`);
+        lines.push(`[通过] Token 验证通过${botName ? ` · Bot: ${botName}` : ''}`);
       } else {
-        lines.push(`❌ 验证未通过：${res?.message || res?.error || '请检查 DISCORD_BOT_TOKEN 与代理设置'}`);
+        lines.push(`[失败] 验证未通过：${res?.message || res?.error || '请检查 DISCORD_BOT_TOKEN 与代理设置'}`);
       }
       if (!hasIntent) {
         lines.push(
-          '⚠️ 未开启 MESSAGE CONTENT INTENT！请前往：Discord 开发者后台 → 你的应用 → Bot → Privileged Gateway Intents → 打开 MESSAGE CONTENT INTENT'
+          '[警告] 未开启 MESSAGE CONTENT INTENT！请前往：Discord 开发者后台 → 你的应用 → Bot → Privileged Gateway Intents → 打开 MESSAGE CONTENT INTENT'
         );
       } else if (ok) {
-        lines.push('✅ Message Content Intent 已开启');
+        lines.push('[通过] Message Content Intent 已开启');
       }
       if (res?.message && ok) {
         lines.push(res.message);
       }
       discordTestBox.textContent = lines.join('\n');
     } catch (err) {
-      discordTestBox.textContent = `❌ Discord 连接测试失败：${errMsg(err)}`;
+      discordTestBox.textContent = `[失败] Discord 连接测试失败：${errMsg(err)}`;
     } finally {
       btn.disabled = false;
     }
@@ -448,7 +448,7 @@ export function createSettingsTab(container, ctx) {
             ? `${res.latency_ms} ms`
             : '';
       const lines = [
-        `${ok ? '✅ AI 测试通过' : '❌ AI 测试异常'}${latency ? `（耗时 ${latency}）` : ''}`,
+        `${ok ? '[通过] AI 测试通过' : '[异常] AI 测试异常'}${latency ? `（耗时 ${latency}）` : ''}`,
       ];
       if (res?.message || res?.error) {
         lines.push(`说明：${res.message || res.error}`);
@@ -459,7 +459,7 @@ export function createSettingsTab(container, ctx) {
       }
       aiTestBox.textContent = lines.join('\n');
     } catch (err) {
-      aiTestBox.textContent = `❌ AI 测试失败：${errMsg(err)}`;
+      aiTestBox.textContent = `[失败] AI 测试失败：${errMsg(err)}`;
     } finally {
       btn.disabled = false;
     }

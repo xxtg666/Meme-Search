@@ -397,6 +397,59 @@ export function createMemesTab(container, ctx) {
     }
   }
 
+  function createBadgeSvg(kind) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('width', '12');
+    svg.setAttribute('height', '12');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    if (kind === 'multi') {
+      const r = document.createElementNS(NS, 'rect');
+      r.setAttribute('x', '3');
+      r.setAttribute('y', '4');
+      r.setAttribute('width', '13');
+      r.setAttribute('height', '13');
+      r.setAttribute('rx', '2');
+      const p = document.createElementNS(NS, 'path');
+      p.setAttribute('d', 'M8 20h10a2 2 0 0 0 2-2V8');
+      svg.appendChild(r);
+      svg.appendChild(p);
+    } else if (kind === 'long') {
+      const r = document.createElementNS(NS, 'rect');
+      r.setAttribute('x', '6');
+      r.setAttribute('y', '2');
+      r.setAttribute('width', '12');
+      r.setAttribute('height', '20');
+      r.setAttribute('rx', '2');
+      const l1 = document.createElementNS(NS, 'line');
+      l1.setAttribute('x1', '9');
+      l1.setAttribute('y1', '8');
+      l1.setAttribute('x2', '15');
+      l1.setAttribute('y2', '8');
+      const l2 = document.createElementNS(NS, 'line');
+      l2.setAttribute('x1', '9');
+      l2.setAttribute('y1', '12');
+      l2.setAttribute('x2', '15');
+      l2.setAttribute('y2', '12');
+      const l3 = document.createElementNS(NS, 'line');
+      l3.setAttribute('x1', '9');
+      l3.setAttribute('y1', '16');
+      l3.setAttribute('x2', '13');
+      l3.setAttribute('y2', '16');
+      svg.appendChild(r);
+      svg.appendChild(l1);
+      svg.appendChild(l2);
+      svg.appendChild(l3);
+    }
+    return svg;
+  }
+
   function statusBadgeNode(status) {
     const map = {
       success: { cls: 'adm-badge-success', label: '成功' },
@@ -441,9 +494,13 @@ export function createMemesTab(container, ctx) {
 
       const mediaBadges = [];
       const imgCount = meme.image_count ?? (Array.isArray(meme.assets) ? meme.assets.length : 1);
-      if (imgCount > 1) mediaBadges.push(el('span', { class: 'media-pill', text: `📚 ${imgCount}` }));
+      if (imgCount > 1) {
+        mediaBadges.push(el('span', { class: 'media-pill' }, [createBadgeSvg('multi'), String(imgCount)]));
+      }
       if (meme.is_animated) mediaBadges.push(el('span', { class: 'media-pill', text: 'GIF' }));
-      if (meme.is_long) mediaBadges.push(el('span', { class: 'media-pill', text: '📜 长图' }));
+      if (meme.is_long) {
+        mediaBadges.push(el('span', { class: 'media-pill' }, [createBadgeSvg('long'), '长图']));
+      }
       if (meme.is_spoiler) mediaBadges.push(el('span', { class: 'media-pill', text: '剧透' }));
       if (meme.is_nsfw) mediaBadges.push(el('span', { class: 'media-pill', text: 'NSFW' }));
 
@@ -487,14 +544,10 @@ export function createMemesTab(container, ctx) {
         metaLines.push(el('div', { text: statusExtra.join(' · ') }));
       }
 
+      // ROUND2 §4.2: 移除“原消息↗ / 原图链接↗”按钮，保留来源名与分享页链接
       const linksRow = el('div', { style: 'display:flex; gap:8px; flex-wrap:wrap;' });
       if (meme.source && meme.source.name) {
         linksRow.appendChild(el('span', { text: `来源：${meme.source.name}` }));
-      }
-      if (meme.discord_url) {
-        linksRow.appendChild(el('a', { href: meme.discord_url, target: '_blank', rel: 'noopener', text: '原消息↗' }));
-      } else if (meme.original_url) {
-        linksRow.appendChild(el('a', { href: meme.original_url, target: '_blank', rel: 'noopener', text: '原图链接↗' }));
       }
       if (meme.analysis_status === 'success') {
         linksRow.appendChild(el('a', { href: meme.share_url || `/m/${meme.id}`, target: '_blank', rel: 'noopener', text: '分享页↗' }));
@@ -503,10 +556,21 @@ export function createMemesTab(container, ctx) {
         metaLines.push(linksRow);
       }
 
+      // ROUND2 §5.3: 卡片最多展示 5 个柔和色底胶囊标签，超出显示 +N（编辑弹窗内查看编辑全部）
       const tagsWrap = el('div', { class: 'adm-card-tags' });
-      (Array.isArray(meme.tags) ? meme.tags : []).slice(0, 10).forEach((t) => {
+      const allTags = Array.isArray(meme.tags) ? meme.tags : [];
+      allTags.slice(0, 5).forEach((t) => {
         tagsWrap.appendChild(el('span', { class: 'tag-chip', text: t }));
       });
+      if (allTags.length > 5) {
+        tagsWrap.appendChild(
+          el('span', {
+            class: 'tag-chip tag-chip-more',
+            title: allTags.slice(5).join('、'),
+            text: `+${allTags.length - 5}`,
+          })
+        );
+      }
 
       const titleContent =
         hlTerms.length > 0 && typeof highlightText === 'function'
@@ -1369,7 +1433,7 @@ export function createMemesTab(container, ctx) {
           detachBtn.addEventListener('click', () => detachSingleAsset(asset));
         }
 
-        row.appendChild(el('span', { class: 'text-muted mono', text: assets.length > 1 ? `☰ #${idx + 1}` : '#1' }));
+        row.appendChild(el('span', { class: 'text-muted mono', text: assets.length > 1 ? `:: #${idx + 1}` : '#1' }));
         row.appendChild(
           el('img', {
             class: 'edit-asset-thumb',

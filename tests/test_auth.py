@@ -151,9 +151,22 @@ def test_admin_key_rotation_invalidates_old_cookies(
         assert c2.get("/api/admin/settings").status_code == 401
 
 
-def test_public_endpoints_do_not_expose_logs_or_legacy_triggers(client: TestClient) -> None:
-    """T-09 / SEC-05 / SEC-06：公开接口不暴露日志，旧 /api/progress 与 /api/trigger-* 已移除，无通配 CORS。"""
+def test_public_endpoints_do_not_expose_logs_or_legacy_triggers(
+    client: TestClient,
+    admin_key: str,
+) -> None:
+    """T-09 / SEC-05 / SEC-06 / 第二轮第 2 节：公开接口（含 /api/status）不暴露日志或密钥，旧触发接口保持 404。"""
+    from app.settings import save_settings
+
     secret_marker = "SENSITIVE_INTERNAL_LOG_MARKER_9981"
+    openai_secret = "sk-super-secret-openai-key-999999"
+    discord_secret = "discord-bot-secret-token-888888"
+    save_settings(
+        {
+            "OPENAI_API_KEY": openai_secret,
+            "DISCORD_BOT_TOKEN": discord_secret,
+        }
+    )
     append_log("ERROR", secret_marker)
 
     # 旧暴露接口不存在
@@ -161,10 +174,28 @@ def test_public_endpoints_do_not_expose_logs_or_legacy_triggers(client: TestClie
     assert client.get("/api/trigger-fetch").status_code == 404
     assert client.get("/api/trigger-retry").status_code == 404
 
-    # 公开接口不返回内部日志且无 CORS * 头
-    for path in ("/healthz", "/api/stats", "/"):
+    # 公开实时进度接口免登录返回 200，含必要进度与 ETA 字段，且严禁暴露 logs / pause_reason / 内部条目 / 密钥
+    status_resp = client.get("/api/status", headers={"Origin": "https://evil.example.com"})
+    assert status_resp.status_code == 200
+    status_data = status_resp.json()
+    for required_key in ("fetch", "ai", "maintenance", "summary"):
+        assert required_key in status_data
+    assert "rate_per_min" in status_data["ai"]
+    assert "eta_s" in status_data["ai"]
+    assert "eta_s" in status_data["maintenance"]
+
+    assert "logs" not in status_data
+    assert "latest_seq" not in status_data
+    assert "pause_reason" not in status_data.get("ai", {})
+    assert "current" not in status_data.get("ai", {})
+
+    # 公开接口不返回内部日志、配置密钥或管理密钥，且无 CORS * 头
+    for path in ("/healthz", "/api/stats", "/api/status", "/"):
         resp = client.get(path, headers={"Origin": "https://evil.example.com"})
         assert secret_marker not in resp.text
+        assert openai_secret not in resp.text
+        assert discord_secret not in resp.text
+        assert admin_key not in resp.text
         assert resp.headers.get("access-control-allow-origin") != "*"
 
 

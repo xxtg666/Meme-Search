@@ -731,3 +731,85 @@ def test_backfill_and_similar_maintenance_and_ai_round_summary(db: Session) -> N
     assert final_status["last_ai"]["success"] == 2
     assert final_status["last_ai"]["failed"] == 0
 
+
+def test_get_public_status_summary_eta_and_no_sensitive_leaks(db: Session) -> None:
+    """Round 2 §2: public status exposes summary + tracks + ETA while stripping logs/pause_reason/current."""
+    import time
+
+    _configure_ai()
+    _seed_meme(idx=201, status="success", due_offset_s=None, title="已公开梗图")
+    pending_id = _seed_meme(idx=202, status="pending", due_offset_s=-2.0, title="未公开待分析敏感词XYZ")
+    _seed_meme(idx=203, status="failed", due_offset_s=None)
+    _seed_meme(idx=204, status="rejected", due_offset_s=None)
+
+    append_log("ERROR", "SECRET_LOG_TRACE_MARKER sk-hidden-token-9999")
+    worker.pause_ai("AI 鉴权或额度错误 (401): Invalid key sk-hidden-token-9999", by_auth=True)
+
+    # Simulate an inflight item with unpublished internal title and active maintenance task
+    now_m = time.monotonic()
+    with worker._state_lock:
+        worker._inflight[pending_id] = {
+            "id": pending_id,
+            "title": "INTERNAL_UNPUBLISHED_TITLE_XYZ",
+            "images": 3,
+        }
+    for offset in (-50.0, -35.0, -20.0, -5.0):
+        worker.record_ai_completion(now_m + offset)
+
+    worker._fetch_progress.running = True
+    worker._fetch_progress.source_index = 2
+    worker._fetch_progress.source_total = 5
+    worker._fetch_progress.source_name = "PRIVATE_DISCORD_CHANNEL_XYZ"
+
+    worker._maintenance_progress.start_task("补全缩略图与哈希", total=20, now_mono=now_m - 10.0)
+    worker._maintenance_progress.done = 5
+
+    pub_paused = worker.get_public_status()
+    assert set(pub_paused.keys()) == {
+        "fetch",
+        "ai",
+        "maintenance",
+        "last_fetch",
+        "last_ai",
+        "summary",
+    }
+    assert "logs" not in pub_paused
+    assert "latest_seq" not in pub_paused
+    assert "pause_reason" not in pub_paused["ai"]
+    assert "current" not in pub_paused["ai"]
+    assert pub_paused["fetch"]["source_name"] == ""
+    assert pub_paused["fetch"]["source_index"] == 2
+    assert pub_paused["fetch"]["source_total"] == 5
+    assert pub_paused["ai"]["paused"] is True
+    assert pub_paused["ai"]["active_count"] == 1
+    assert pub_paused["ai"]["eta_s"] is None  # paused -> eta_s is null
+    assert pub_paused["summary"] == {
+        "total": 4,
+        "success": 1,
+        "pending": 1,
+        "failed": 1,
+    }
+    assert pub_paused["maintenance"]["running"] is True
+    assert isinstance(pub_paused["maintenance"]["eta_s"], int)
+    assert pub_paused["maintenance"]["eta_s"] > 0
+
+    serialized = json.dumps(pub_paused, ensure_ascii=False)
+    assert "SECRET_LOG_TRACE_MARKER" not in serialized
+    assert "sk-hidden-token-9999" not in serialized
+    assert "Invalid key" not in serialized
+    assert "INTERNAL_UNPUBLISHED_TITLE_XYZ" not in serialized
+    assert "未公开待分析敏感词XYZ" not in serialized
+    assert "PRIVATE_DISCORD_CHANNEL_XYZ" not in serialized
+
+    # Admin status still retains source_name for the admin dashboard
+    assert worker.get_status()["fetch"]["source_name"] == "PRIVATE_DISCORD_CHANNEL_XYZ"
+
+    # Resume AI -> eta_s and rate_per_min are populated
+    worker.resume_ai()
+    pub_running = worker.get_public_status()
+    assert pub_running["ai"]["paused"] is False
+    assert pub_running["ai"]["rate_per_min"] == 4.0
+    assert isinstance(pub_running["ai"]["eta_s"], int)
+    assert pub_running["ai"]["eta_s"] > 0
+
+

@@ -1,7 +1,8 @@
 /**
- * Share page (`/m/{id}`) client renderer (Spec 20 & CONVENTIONS section 4).
- * Reads server-injected JSON from `#meme-data`, applies Spoiler/NSFW blur gate,
- * renders full image list + metadata + copy/download/stitch actions + lightbox.
+ * Share page (`/m/{id}`) client renderer (Round 4):
+ * - Top pure linear SVG icon action toolbar placed directly ABOVE title (desktop & mobile)
+ * - Zero Emoji, zero external original post links, zero source channel name
+ * - Reads server-injected JSON from `#meme-data`, applies Spoiler/NSFW blur gate, opens lightbox
  */
 
 import {
@@ -13,6 +14,7 @@ import {
   initTheme,
   getResolvedTheme,
   toggleTheme,
+  createSvgIcon,
 } from './shared/dom.js';
 import { formatLocalTime, formatRelativeTime } from './shared/format.js';
 import { copyAssetImage, copyText, downloadUrl, stitchAndOutput } from './shared/clipboard.js';
@@ -30,7 +32,10 @@ function readDirectSensitivePref() {
 
 function syncThemeButton(btn) {
   if (!btn) return;
-  btn.textContent = getResolvedTheme() === 'dark' ? '浅色主题' : '深色主题';
+  const isDark = getResolvedTheme() === 'dark';
+  clear(btn);
+  btn.appendChild(createSvgIcon(isDark ? 'sun' : 'moon', 16));
+  btn.title = isDark ? '切换为浅色主题' : '切换为深色主题';
 }
 
 function parseMemeData() {
@@ -43,6 +48,35 @@ function parseMemeData() {
   } catch {
     return null;
   }
+}
+
+function buildShareIconAction(iconName, label, action, opts = {}) {
+  const cls = opts.primary
+    ? 'ms-lightbox__action-btn ms-lightbox__action-btn--primary'
+    : 'ms-lightbox__action-btn';
+  if (opts.href) {
+    return el(
+      'a',
+      {
+        class: cls,
+        href: opts.href,
+        title: label,
+        'aria-label': label,
+      },
+      [createSvgIcon(iconName, 17)]
+    );
+  }
+  return el(
+    'button',
+    {
+      type: 'button',
+      class: cls,
+      dataset: { action },
+      title: label,
+      'aria-label': label,
+    },
+    [createSvgIcon(iconName, 17)]
+  );
 }
 
 function initSharePage() {
@@ -64,7 +98,7 @@ function initSharePage() {
     clear(root);
     root.appendChild(
       el('div', { class: 'empty-box' }, [
-        el('h2', { class: 'empty-box__title', text: '无法加载该梗图' }),
+        el('h2', { class: 'empty-box__title', text: '无法加载该吊图' }),
         el('p', { class: 'empty-box__desc', text: '分享数据缺失或已被移除。' }),
         el('a', { href: '/', class: 'ms-btn ms-btn--primary', text: '打开图库' }),
       ])
@@ -93,7 +127,7 @@ function initSharePage() {
     const img = el('img', {
       class: revealed ? 'share-asset-card__img' : 'share-asset-card__img is-blurred',
       src: asset.url,
-      alt: assets.length > 1 ? `${meme.title || '梗图'} (${idx + 1}/${assets.length})` : meme.title || '梗图',
+      alt: assets.length > 1 ? `${meme.title || '吊图'} (${idx + 1}/${assets.length})` : meme.title || '吊图',
       loading: idx === 0 ? 'eager' : 'lazy',
     });
 
@@ -127,7 +161,7 @@ function initSharePage() {
 
     const bar = el('div', { class: 'share-asset-card__bar' }, [
       el('span', { text: metaLabel }),
-      el('div', { style: { display: 'flex', gap: '6px' } }, [
+      el('div', { style: { display: 'flex', gap: '8px' } }, [
         el('button', {
           type: 'button',
           class: 'ms-btn',
@@ -146,27 +180,49 @@ function initSharePage() {
     gallery.appendChild(el('article', { class: 'share-asset-card' }, [imgWrap, bar]));
   });
 
-  // Info sidebar
-  const infoChildren = [];
+  // Info sidebar: Pure SVG Icon Toolbar ABOVE Title (desktop & mobile)
+  const toolbarBtns = [
+    buildShareIconAction('copy', assets.length > 1 ? '复制首图' : '复制图片', 'copy-cover', { primary: true }),
+    buildShareIconAction('download', assets.length > 1 ? '下载首图' : '下载原图', 'download-cover'),
+    buildShareIconAction('share', '复制本页链接', 'copy-share-url'),
+  ];
+
+  if (meme.text_content) {
+    toolbarBtns.push(buildShareIconAction('text', '复制图中文字', 'copy-ocr'));
+  }
+
+  if (assets.length > 1) {
+    toolbarBtns.push(
+      buildShareIconAction('stitch-copy', '拼成长图复制', 'stitch-copy'),
+      buildShareIconAction('stitch-download', '拼成长图下载', 'stitch-download')
+    );
+  }
+
+  toolbarBtns.push(buildShareIconAction('gallery', '打开图库', '', { href: '/' }));
+
+  const iconToolbar = el('div', { class: 'ms-icon-toolbar', role: 'toolbar', 'aria-label': '图片操作' }, toolbarBtns);
+
+  const infoChildren = [iconToolbar];
   const badges = [];
   if (meme.is_nsfw) badges.push(el('span', { class: 'meme-badge', text: 'NSFW' }));
   if (meme.is_spoiler) badges.push(el('span', { class: 'meme-badge', text: '剧透' }));
-  if (assets.length > 1) badges.push(el('span', { class: 'meme-badge', text: `📚 ${assets.length} 张` }));
+  if (assets.length > 1) {
+    badges.push(el('span', { class: 'meme-badge' }, [createSvgIcon('layers', 13), `${assets.length} 张`]));
+  }
   if (meme.is_animated) badges.push(el('span', { class: 'meme-badge meme-badge--gif', text: 'GIF' }));
-  if (meme.is_long) badges.push(el('span', { class: 'meme-badge', text: '📜 长图' }));
+  if (meme.is_long) {
+    badges.push(el('span', { class: 'meme-badge' }, [createSvgIcon('scroll-tall', 13), '长图']));
+  }
 
   if (badges.length > 0) {
     infoChildren.push(el('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } }, badges));
   }
 
-  infoChildren.push(el('h1', { class: 'share-title', text: meme.title || `梗图 #${meme.id}` }));
+  infoChildren.push(el('h1', { class: 'share-title', text: meme.title || `吊图 #${meme.id}` }));
 
   const metaParts = [];
   if (meme.posted_at) {
     metaParts.push(`${formatLocalTime(meme.posted_at)}（${formatRelativeTime(meme.posted_at)}）`);
-  }
-  if (meme.source && meme.source.name) {
-    metaParts.push(`来源：${meme.source.name}`);
   }
   if (metaParts.length > 0) {
     infoChildren.push(el('div', { style: { fontSize: '0.84rem', color: 'var(--text-muted)' }, text: metaParts.join(' · ') }));
@@ -208,76 +264,6 @@ function initSharePage() {
       ])
     );
   }
-
-  const sourceHref = meme.discord_url || meme.original_url;
-  if (sourceHref) {
-    infoChildren.push(
-      el('div', { style: { fontSize: '0.85rem' } }, [
-        el('a', {
-          href: sourceHref,
-          target: '_blank',
-          rel: 'noopener noreferrer',
-          text: meme.discord_url ? '查看 Discord 原帖消息 ↗' : '查看原始图片链接 ↗',
-        }),
-      ])
-    );
-  }
-
-  const actions = [
-    el('button', {
-      type: 'button',
-      class: 'ms-btn ms-btn--primary',
-      dataset: { action: 'copy-cover' },
-      text: assets.length > 1 ? '复制首图' : '复制图片',
-    }),
-    el('button', {
-      type: 'button',
-      class: 'ms-btn',
-      dataset: { action: 'download-cover' },
-      text: assets.length > 1 ? '下载首图' : '下载原图',
-    }),
-    el('button', {
-      type: 'button',
-      class: 'ms-btn',
-      dataset: { action: 'copy-share-url' },
-      text: '复制本页链接',
-    }),
-    el('a', {
-      href: '/',
-      class: 'ms-btn',
-      text: '打开图库',
-    }),
-  ];
-
-  if (meme.text_content) {
-    actions.push(
-      el('button', {
-        type: 'button',
-        class: 'ms-btn',
-        dataset: { action: 'copy-ocr' },
-        text: '复制图中文字',
-      })
-    );
-  }
-
-  if (assets.length > 1) {
-    actions.push(
-      el('button', {
-        type: 'button',
-        class: 'ms-btn',
-        dataset: { action: 'stitch-copy' },
-        text: '拼成长图复制',
-      }),
-      el('button', {
-        type: 'button',
-        class: 'ms-btn',
-        dataset: { action: 'stitch-download' },
-        text: '拼成长图下载',
-      })
-    );
-  }
-
-  infoChildren.push(el('div', { class: 'share-actions' }, actions));
 
   const infoPanel = el('aside', { class: 'share-info-panel' }, infoChildren);
   const layout = el('div', { class: 'share-layout' }, [gallery, infoPanel]);

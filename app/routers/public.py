@@ -11,8 +11,8 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
 from app.models import Meme, MemeSource
-from app.schemas import MemeListOut, MemeOut, MemeSimilarOut, meme_to_out
-from app.services import search_engine
+from app.schemas import MemeListOut, MemeOut, MemeSimilarOut, meme_to_out, meme_to_similar_out
+from app.services import search_engine, worker
 from app.services.image_proc import InvalidImageError
 from app.settings import get_setting
 
@@ -38,7 +38,7 @@ def _build_share_404_html() -> str:
     return (
         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\">"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">"
-        "<title>404 未找到 - Meme Search</title></head>"
+        "<title>404 未找到 - 吊图一堆</title></head>"
         "<body style=\"font-family:system-ui,sans-serif;padding:48px 20px;text-align:center;\">"
         "<h1>404 梗图不存在或暂不可用</h1>"
         "<p><a href=\"/\">返回图库首页</a></p>"
@@ -125,7 +125,7 @@ def share_page(
 
     base_title = meme.title or f"梗图 #{meme.id}"
     og_title = f"{prefix}{base_title}"
-    page_title = f"{og_title} - Meme Search"
+    page_title = f"{og_title} - 吊图一堆"
 
     base_url = _resolve_public_base_url(request)
     og_meta = _build_og_meta(meme, base_url=base_url, og_title=og_title)
@@ -262,15 +262,20 @@ def get_similar_memes(
     meme_id: int,
     db: Session = Depends(get_db),
 ) -> dict[str, list[MemeSimilarOut]]:
-    """找相似梗图：按封面哈希查询距离 <= 12 的前 50 个，排除自身（15.5 / 18.1）。"""
-    hits = search_engine.find_similar_memes(
-        db, meme_id, visible_only=True, limit=50, max_distance=12
+    """找相似梗图：两层召回（全资产视觉相似 + IDF 加权标签相似，15.5 / 第二轮第 3 节）。"""
+    hits = search_engine.find_similar_memes_detailed(
+        db, meme_id, visible_only=True, limit=50
     )
     if hits is None:
         raise HTTPException(status_code=404, detail="梗图不存在")
     items = [
-        MemeSimilarOut(**meme_to_out(m).model_dump(), distance=dist)
-        for m, dist in hits
+        meme_to_similar_out(
+            hit.meme,
+            distance=hit.distance,
+            match_type=hit.match_type,
+            shared_tags=hit.shared_tags,
+        )
+        for hit in hits
     ]
     return {"items": items}
 
@@ -280,7 +285,7 @@ def search_by_uploaded_image(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ) -> dict[str, list[MemeSimilarOut]]:
-    """以图搜图：接收 <= 1MB 图片，计算感知哈希并返回距离 <= 12 的前 50 个可见梗图（15.5 / 18.1）。"""
+    """以图搜图：接收 <= 1MB 图片，联合感知哈希召回最多 50 个可见梗图（15.5 / 第二轮第 3 节）。"""
     data = file.file.read(MAX_IMAGE_SEARCH_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="上传图片为空")
@@ -289,13 +294,15 @@ def search_by_uploaded_image(
 
     try:
         hits = search_engine.search_by_image(
-            db, data, visible_only=True, limit=50, max_distance=12
+            db, data, visible_only=True, limit=50
         )
     except InvalidImageError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     items = [
-        MemeSimilarOut(**meme_to_out(m).model_dump(), distance=dist)
+        meme_to_similar_out(
+            m, distance=dist, match_type="visual", shared_tags=[]
+        )
         for m, dist in hits
     ]
     return {"items": items}
@@ -356,3 +363,9 @@ def public_stats(
         "total": total,
         "initializing": total == 0,
     }
+
+
+@router.get("/api/status")
+def public_status() -> dict[str, Any]:
+    """公开实时进度接口（第二轮第 2 节）：免登录可查抓取/AI/维护/概览与 ETA，严格不含日志与错误原文。"""
+    return worker.get_public_status()

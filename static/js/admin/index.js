@@ -121,7 +121,7 @@ export function openModal({ title, size = '', body, footer, onClose, closeOnBack
     type: 'button',
     class: 'adm-btn adm-btn-ghost adm-btn-sm',
     'aria-label': '关闭弹窗',
-    text: '✕',
+    text: '×',
   });
 
   const dialogClass = ['modal-dialog', size ? `modal-dialog-${size}` : ''].filter(Boolean).join(' ');
@@ -447,15 +447,34 @@ function renderAlerts(data) {
   }
 }
 
+function renderKpiRow(containerEl, items) {
+  if (!containerEl) return;
+  clearNode(containerEl);
+  if (!items || items.length === 0) {
+    containerEl.hidden = true;
+    return;
+  }
+  containerEl.hidden = false;
+  items.forEach(({ value, label, tone = '' }) => {
+    containerEl.appendChild(
+      el('div', { class: 'track-kpi-item' }, [
+        el('span', { class: `track-kpi-val${tone ? ` is-${tone}` : ''}`, text: String(value) }),
+        el('span', { class: 'track-kpi-label', text: label }),
+      ])
+    );
+  });
+}
+
 function renderFetchTrack(fetchState = {}, lastFetch = null) {
   const dot = document.getElementById('fetchDot');
   const badge = document.getElementById('fetchBadge');
+  const kpiRow = document.getElementById('fetchKpiRow');
   const barWrap = document.getElementById('fetchProgressWrap');
   const bar = document.getElementById('fetchProgressBar');
   const textEl = document.getElementById('fetchSummaryText');
 
   if (fetchState.running) {
-    dot.className = 'status-dot is-running';
+    dot.className = 'ms-status-dot is-live status-dot';
     badge.className = 'adm-badge adm-badge-accent';
     badge.textContent = '抓取中';
     barWrap.hidden = false;
@@ -471,6 +490,13 @@ function renderFetchTrack(fetchState = {}, lastFetch = null) {
           ? Math.min(100, Math.round((srcIdx / srcTotal) * 100))
           : 0;
     bar.style.width = `${pct}%`;
+
+    renderKpiRow(kpiRow, [
+      { value: `${srcIdx}/${srcTotal}`, label: '来源', tone: 'accent' },
+      { value: `${batchDone}/${batchTotal}`, label: '本批' },
+      { value: fetchState.created ?? 0, label: '新增', tone: 'emerald' },
+      { value: fetchState.skipped ?? 0, label: '跳过' },
+    ]);
 
     const parts = [
       `第 ${srcIdx}/${srcTotal} 个来源${fetchState.source_name ? `（${fetchState.source_name}）` : ''}`,
@@ -490,18 +516,24 @@ function renderFetchTrack(fetchState = {}, lastFetch = null) {
   bar.style.width = '0%';
 
   if (fetchState.configured === false) {
-    dot.className = 'status-dot';
+    dot.className = 'ms-status-dot is-paused status-dot';
     badge.className = 'adm-badge adm-badge-warning';
     badge.textContent = '未配置';
+    renderKpiRow(kpiRow, []);
     textEl.textContent = '未配置 Discord Bot Token';
     return;
   }
 
-  dot.className = 'status-dot is-ok';
+  dot.className = 'ms-status-dot status-dot is-ok';
   badge.className = 'adm-badge adm-badge-muted';
   badge.textContent = '空闲';
 
   if (lastFetch && lastFetch.finished_at) {
+    renderKpiRow(kpiRow, [
+      { value: lastFetch.created ?? 0, label: '上次新增', tone: 'emerald' },
+      { value: lastFetch.messages_scanned ?? 0, label: '扫描消息' },
+      { value: lastFetch.skipped ?? 0, label: '跳过' },
+    ]);
     const dur = lastFetch.duration_s != null ? `（耗时 ${Number(lastFetch.duration_s).toFixed(1)}s）` : '';
     const parts = [
       `上次完成：${format.localTime(lastFetch.finished_at)}${dur}`,
@@ -514,6 +546,7 @@ function renderFetchTrack(fetchState = {}, lastFetch = null) {
     }
     textEl.textContent = parts.join(' · ');
   } else {
+    renderKpiRow(kpiRow, []);
     textEl.textContent = '空闲 · 暂无抓取记录';
   }
 }
@@ -521,6 +554,8 @@ function renderFetchTrack(fetchState = {}, lastFetch = null) {
 function renderAiTrack(ai = {}, lastAi = null) {
   const dot = document.getElementById('aiDot');
   const badge = document.getElementById('aiBadge');
+  const etaPill = document.getElementById('aiEtaPill');
+  const kpiRow = document.getElementById('aiKpiRow');
   const barWrap = document.getElementById('aiProgressWrap');
   const bar = document.getElementById('aiProgressBar');
   const textEl = document.getElementById('aiSummaryText');
@@ -533,19 +568,19 @@ function renderAiTrack(ai = {}, lastAi = null) {
   const isRunning = Boolean(ai.configured !== false && !ai.paused && (currentItems.length > 0 || pending > 0));
 
   if (ai.paused) {
-    dot.className = 'status-dot is-paused';
+    dot.className = 'ms-status-dot status-dot is-paused';
     badge.className = 'adm-badge adm-badge-danger';
     badge.textContent = '已暂停';
   } else if (ai.configured === false) {
-    dot.className = 'status-dot';
+    dot.className = 'ms-status-dot is-paused status-dot';
     badge.className = 'adm-badge adm-badge-warning';
     badge.textContent = '未配置';
   } else if (isRunning) {
-    dot.className = 'status-dot is-running';
+    dot.className = 'ms-status-dot is-live status-dot';
     badge.className = 'adm-badge adm-badge-accent';
     badge.textContent = '分析中';
   } else {
-    dot.className = 'status-dot is-ok';
+    dot.className = 'ms-status-dot status-dot is-ok';
     badge.className = 'adm-badge adm-badge-muted';
     badge.textContent = '空闲';
   }
@@ -554,6 +589,28 @@ function renderAiTrack(ai = {}, lastAi = null) {
     barWrap.hidden = false;
     const pct = roundTotal > 0 ? Math.min(100, Math.round((roundDone / roundTotal) * 100)) : 0;
     bar.style.width = `${pct}%`;
+
+    const kpis = [
+      { value: `${roundDone}/${roundTotal}`, label: '本轮进度', tone: 'accent' },
+      { value: pending, label: '待处理' },
+      { value: ai.success ?? 0, label: '成功', tone: 'emerald' },
+    ];
+    if (ai.rate_per_min !== null && ai.rate_per_min !== undefined) {
+      kpis.push({ value: `${Number(ai.rate_per_min).toFixed(1)}/分`, label: '分析速度', tone: 'amber' });
+    }
+    renderKpiRow(kpiRow, kpis);
+
+    if (etaPill) {
+      if (ai.eta_s !== null && ai.eta_s !== undefined) {
+        etaPill.textContent = `预计剩余 ${format.duration(ai.eta_s)}`;
+        etaPill.hidden = false;
+      } else if (isRunning) {
+        etaPill.textContent = '预计剩余 估算中…';
+        etaPill.hidden = false;
+      } else {
+        etaPill.hidden = true;
+      }
+    }
 
     let line = `待处理 ${pending} · 本轮 ${roundDone}/${roundTotal} · 成功 ${ai.success ?? 0} · 失败 ${ai.failed ?? 0}`;
     // CONVENTIONS §2: AI 速度与预计剩余时间 ETA 显示
@@ -569,11 +626,18 @@ function renderAiTrack(ai = {}, lastAi = null) {
   } else {
     barWrap.hidden = true;
     bar.style.width = '0%';
+    if (etaPill) etaPill.hidden = true;
     if (ai.configured === false) {
+      renderKpiRow(kpiRow, []);
       textEl.textContent = '未配置 AI 接口参数';
     } else if (lastAi && lastAi.finished_at) {
+      renderKpiRow(kpiRow, [
+        { value: lastAi.success ?? 0, label: '上次成功', tone: 'emerald' },
+        { value: lastAi.failed ?? 0, label: '上次失败' },
+      ]);
       textEl.textContent = `上次完成：${format.localTime(lastAi.finished_at)} · 成功 ${lastAi.success ?? 0} · 失败 ${lastAi.failed ?? 0}`;
     } else {
+      renderKpiRow(kpiRow, []);
       textEl.textContent = '空闲 · 队列为空';
     }
   }
@@ -592,6 +656,8 @@ function renderAiTrack(ai = {}, lastAi = null) {
 
 function renderMaintTrack(maint = {}) {
   const track = document.getElementById('trackMaint');
+  const etaPill = document.getElementById('maintEtaPill');
+  const kpiRow = document.getElementById('maintKpiRow');
   if (!maint || !maint.running) {
     track.hidden = true;
     return;
@@ -603,12 +669,26 @@ function renderMaintTrack(maint = {}) {
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   document.getElementById('maintProgressBar').style.width = `${pct}%`;
 
+  renderKpiRow(kpiRow, [
+    { value: `${done}/${total}`, label: '任务进度', tone: 'accent' },
+    { value: `${pct}%`, label: '完成率', tone: 'emerald' },
+  ]);
+
   let detail = `已完成 ${done}/${total}`;
   // CONVENTIONS §2: 维护轨道 ETA 显示
   if (maint.eta_s !== null && maint.eta_s !== undefined) {
-    detail += ` · 预计剩余 ${format.duration(maint.eta_s)}`;
+    const etaStr = format.duration(maint.eta_s);
+    detail += ` · 预计剩余 ${etaStr}`;
+    if (etaPill) {
+      etaPill.textContent = `预计剩余 ${etaStr}`;
+      etaPill.hidden = false;
+    }
   } else {
     detail += ' · 预计剩余 估算中…';
+    if (etaPill) {
+      etaPill.textContent = '预计剩余 估算中…';
+      etaPill.hidden = false;
+    }
   }
   document.getElementById('maintSummaryText').textContent = detail;
 }

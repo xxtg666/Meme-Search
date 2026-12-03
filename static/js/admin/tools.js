@@ -240,7 +240,7 @@ export function createToolsTab(container, ctx) {
           el('td', {}, [
             a.target_tag
               ? el('span', { class: 'adm-badge adm-badge-accent', text: `→ ${a.target_tag}` })
-              : el('span', { class: 'adm-badge adm-badge-danger', text: '🚫 自动丢弃 (NULL)' }),
+              : el('span', { class: 'adm-badge adm-badge-danger', text: '自动丢弃 (NULL)' }),
           ]),
           el('td', {}, [
             el('button', {
@@ -736,7 +736,7 @@ export function createToolsTab(container, ctx) {
             href: '/api/admin/export.json',
             class: 'adm-btn adm-btn-primary adm-btn-sm',
             download: '',
-            text: '⬇ 下载 export.json',
+            text: '下载 export.json',
           }),
         ]),
       ])

@@ -51,6 +51,28 @@ class CachedStaticFiles(StaticFiles):
         await super().__call__(scope, receive, wrap_send)
 
 
+class RevalidatingStaticFiles(StaticFiles):
+    """为 /static 静态资源附加 Cache-Control: no-cache，保留 ETag / Last-Modified 304 协商缓存。"""
+
+    CACHE_CONTROL = b"no-cache"
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        async def wrap_send(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                status = message.get("status", 500)
+                if status in (200, 304):
+                    headers = [
+                        (k, v)
+                        for k, v in message.get("headers", [])
+                        if k.lower() != b"cache-control"
+                    ]
+                    headers.append((b"cache-control", self.CACHE_CONTROL))
+                    message["headers"] = headers
+            await send(message)
+
+        await super().__call__(scope, receive, wrap_send)
+
+
 def compute_static_hashes() -> dict[str, str]:
     """扫描 static/ 目录并缓存每个文件的 SHA-256 前 8 位（第 22 节）。"""
     global _static_hashes
@@ -170,17 +192,17 @@ def create_app(*, enable_background_workers: bool = True) -> FastAPI:
         await _call_optional_hook("app.services.hash_index", "load_from_db")
         if enable_background_workers:
             await _call_optional_hook("app.services.worker", "start")
-        logger.info("Meme-Search 服务启动完成")
+        logger.info("吊图一堆 服务启动完成")
         try:
             yield
         finally:
-            logger.info("Meme-Search 正在关闭...")
+            logger.info("吊图一堆 正在关闭...")
             if enable_background_workers:
                 await _call_optional_hook("app.services.worker", "stop")
             await close_all_clients()
             shutdown_logging()
 
-    fastapi_app = FastAPI(title="Meme-Search", version="2.0.0", lifespan=lifespan)
+    fastapi_app = FastAPI(title="吊图一堆", version="2.0.0", lifespan=lifespan)
 
     # 注册路由（必选 + 正在并行开发的可选模块路由）
     fastapi_app.include_router(admin_auth.router)
@@ -216,7 +238,9 @@ def create_app(*, enable_background_workers: bool = True) -> FastAPI:
             return HTMLResponse(content=content, headers={"Cache-Control": "no-cache"})
 
     p = paths()
-    fastapi_app.mount("/static", StaticFiles(directory=str(p.static_dir), check_dir=False), name="static")
+    fastapi_app.mount(
+        "/static", RevalidatingStaticFiles(directory=str(p.static_dir), check_dir=False), name="static"
+    )
     fastapi_app.mount(
         "/uploads", CachedStaticFiles(directory=str(p.uploads_dir), check_dir=False), name="uploads"
     )
